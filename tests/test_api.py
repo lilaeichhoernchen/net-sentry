@@ -24,7 +24,7 @@ def reset_api_rate_limits():
     limiter.reset()
 
 
-@pytest.fixture()
+@pytest.fixture
 def db_engine():
     """Create an in-memory database engine for testing."""
     engine = create_engine(
@@ -40,7 +40,7 @@ def db_engine():
         engine.dispose()
 
 
-@pytest.fixture()
+@pytest.fixture
 def client(db_engine):
     """Create a test client with dependency override."""
 
@@ -56,7 +56,7 @@ def client(db_engine):
     set_engine(None)
 
 
-@pytest.fixture()
+@pytest.fixture
 def seeded_client(db_engine):
     """Create a test client with seeded data."""
     now = datetime.now(UTC)
@@ -101,7 +101,7 @@ class TestNearbyDiscovery:
     def test_empty_nearby_page_explains_discovery(self, client):
         response = client.get("/nearby")
         assert response.status_code == 200
-        assert "No Windows nearby scan has completed" in response.text
+        assert "No nearby scan has completed" in response.text
         assert "not proof of LAN access" in response.text
 
     def test_nearby_pagination_escaping_and_diagnostics(self, client, db_engine):
@@ -413,7 +413,20 @@ class TestWebPortScan:
         assert _web_port_scan.status()["state"] == "failed"
         assert "80/http" in seeded_client.get("/").text
 
-    @pytest.mark.parametrize("address", [None, "host.example", "0.0.0.0", "224.0.0.1", "::1", "255.255.255.255"])
+    @pytest.mark.parametrize(
+        "address",
+        [
+            None,
+            "host.example",
+            "127.0.0.1",
+            "169.254.169.254",
+            "8.8.8.8",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "255.255.255.255",
+        ],
+    )
     def test_unscannable_addresses(self, address):
         from src.web_port_scan import can_scan
 
@@ -421,9 +434,15 @@ class TestWebPortScan:
 
 
 @pytest.mark.parametrize(
-    "rtt,bound,text", [(3.2, False, "3.2 ms"), (1, True, "&lt;1.0 ms"), (None, False, "No ping reply")]
+    ("rtt", "bound", "text", "detail_text"),
+    [
+        (3.2, False, "3.2 ms", "3.2 ms"),
+        (59.5, False, "60 ms", "59.5 ms"),
+        (1, True, "&lt;1 ms", "&lt;1.0 ms"),
+        (None, False, "No ping reply", "No ping reply"),
+    ],
 )
-def test_network_ping_in_table_detail_and_api(seeded_client, db_engine, rtt, bound, text):
+def test_network_ping_in_table_detail_and_api(seeded_client, db_engine, rtt, bound, text, detail_text):
     with get_session(db_engine) as session:
         device = session.query(Device).first()
         device.device_type = "network"
@@ -431,8 +450,9 @@ def test_network_ping_in_table_detail_and_api(seeded_client, db_engine, rtt, bou
         device.ping_rtt_ms = rtt
         device.ping_rtt_upper_bound = bound
         device.ping_checked_at = datetime.now(UTC)
-    for url in ("/", "/api/v1/devices-table", "/devices/AA:BB:CC:DD:EE:FF"):
+    for url in ("/", "/api/v1/devices-table"):
         assert text in seeded_client.get(url).text
+    assert detail_text in seeded_client.get("/devices/AA:BB:CC:DD:EE:FF").text
     data = seeded_client.get("/api/v1/devices/AA:BB:CC:DD:EE:FF").json()
     assert data["ping_rtt_ms"] == rtt
     assert data["ping_rtt_upper_bound"] == bound
@@ -502,7 +522,7 @@ def test_persisted_pending_scan_retries_after_restart(seeded_client, db_engine, 
     with get_session(db_engine) as session:
         device = session.query(Device).first()
         assert device.port_scan_requested_at is None
-        assert device.open_ports == "80/http"
+        assert device.open_ports == "22/ssh,80/http"  # nobody was asked, so nothing known is deleted
 
 
 def test_failed_pending_retry_preserves_request_and_cached_ports(seeded_client, db_engine):
@@ -525,7 +545,7 @@ def test_failed_pending_retry_preserves_request_and_cached_ports(seeded_client, 
 
 
 @pytest.mark.parametrize(
-    "attempts,replies,loss,text",
+    ("attempts", "replies", "loss", "text"),
     [
         (20, 18, 10.0, "18/20 pings"),
         (4, 0, 100.0, "0/4 pings"),
@@ -544,14 +564,15 @@ def test_ping_reply_statistics_in_ui_and_api(seeded_client, db_engine, attempts,
         html = seeded_client.get(url).text
         assert text in html
         if loss is not None:
-            assert f"{loss:.1f}%" in html
+            # The table drops decimals it does not need; the device page keeps one.
+            assert (f"{loss:.1f}%" if url.startswith("/devices/") else f">{loss:g}%<") in html
     data = seeded_client.get("/api/v1/devices/AA:BB:CC:DD:EE:FF").json()
     assert data["ping_attempts"] == attempts
     assert data["ping_replies"] == replies
     assert data["ping_loss_percent"] == loss
 
 
-@pytest.mark.parametrize("attempts,replies,loss", [(10, 8, 20.0), (3, 0, 100.0), (0, 0, None)])
+@pytest.mark.parametrize(("attempts", "replies", "loss"), [(10, 8, 20.0), (3, 0, 100.0), (0, 0, None)])
 def test_visibility_window_ping_loss_in_details_fragment_and_export(seeded_client, db_engine, attempts, replies, loss):
     with get_session(db_engine) as session:
         device = session.query(Device).first()
@@ -611,6 +632,46 @@ def test_radio_page_and_log_import(seeded_client, db_engine):
     )
 
 
+@pytest.mark.parametrize(
+    ("kind", "icon"),
+    [
+        ("network", "network"),
+        ("ssdp", "network"),
+        ("mdns", "network"),
+        ("netbios", "network"),
+        ("wifi", "wifi"),
+        ("wifi_ap", "wifi-ap"),
+        ("wifi_client", "wifi-client"),
+        ("bluetooth", "bluetooth"),
+        ("snmp", "snmp"),
+        ("<zigbee>", "other"),
+    ],
+)
+def test_type_is_an_icon_with_the_name_on_hover(client, db_engine, kind, icon):
+    from html import escape
+
+    with get_session(db_engine) as session:
+        session.add(Device(mac_address="02:00:00:00:03:01", device_type=kind))
+    html = client.get("/").text
+    name = escape(kind)
+    assert f'title="{name}" aria-label="{name}"><svg' in html
+    assert f'<use href="#type-{icon}">' in html and f'<symbol id="type-{icon}"' in html
+    assert "<zigbee>" not in html
+
+
+def test_main_table_signal_has_no_false_precision(client, db_engine):
+    now = datetime.now(UTC)
+    with get_session(db_engine) as session:
+        session.add(Device(mac_address="02:00:00:00:02:01", device_type="bluetooth"))
+        session.add(
+            VisibilityWindow(
+                mac_address="02:00:00:00:02:01", first_seen=now, last_seen=now, signal_strength_dbm=-85.0, scan_count=1
+            )
+        )
+    html = client.get("/api/v1/devices-table").text
+    assert ">-85 dBm</span>" in html and 'title="-85.0 dBm"' in html
+
+
 @pytest.mark.parametrize("order", ["asc", "desc"])
 def test_ping_loss_sort_is_global_and_unknown_values_are_last(seeded_client, db_engine, order):
     import re
@@ -624,7 +685,7 @@ def test_ping_loss_sort_is_global_and_unknown_values_are_last(seeded_client, db_
         first = seeded_client.get(f"{prefix}sort=ping_loss&order={order}&page=1").text
         second = seeded_client.get(f"{prefix}sort=ping_loss&order={order}&page=2").text
         assert re.findall(r"<code>([^<]+)</code>", first) == expected[:50]
-        assert re.findall(r"<code>([^<]+)</code>", second) == expected[50:] + ["AA:BB:CC:DD:EE:FF"]
+        assert re.findall(r"<code>([^<]+)</code>", second) == [*expected[50:], "AA:BB:CC:DD:EE:FF"]
         assert f"sort=ping_loss&amp;order={order}" in first
     assert seeded_client.get("/?sort=invalid").status_code == 422
 
@@ -692,7 +753,7 @@ def test_window_loss_has_its_own_sortable_column(seeded_client, db_engine):
 
 
 @pytest.mark.parametrize(
-    "column,asc,desc",
+    ("column", "asc", "desc"),
     [
         ("mac", [0, 1, 2], [2, 1, 0]),
         ("type", [1, 2, 0], [0, 2, 1]),
@@ -773,9 +834,194 @@ def test_main_table_column_sorting(client, db_engine, column, asc, desc):
     assert 'aria-sort="ascending"' in page
 
 
+@pytest.mark.parametrize(("order", "expected"), [("asc", [2, 1, 3, 5, 4, 0, 6, 7]), ("desc", [3, 1, 2, 4, 5, 0, 6, 7])])
+def test_ip_column_sorts_numerically_with_missing_addresses_last(client, db_engine, order, expected):
+    import re
+
+    ips = [None, "192.168.1.10", "192.168.1.2", "192.168.1.100", "fe80::10%eth0", "fe80::2", "", "<not an address>"]
+    with get_session(db_engine) as session:
+        for i, ip in enumerate(ips):
+            session.add(Device(mac_address=f"02:00:00:00:00:{i:02X}", device_type="network", ip_address=ip))
+    for prefix in ("/?", "/api/v1/devices-table?"):
+        html = client.get(f"{prefix}sort=ip&order={order}").text
+        assert re.findall(r"<code>02:00:00:00:00:(\w\w)</code>", html) == [f"{i:02X}" for i in expected]
+        cells = [
+            re.sub(r"<[^>]+>", "", c).strip()
+            for c in re.findall(r'<td class="device-ip"[^>]*>(.*?)</td>', html, re.DOTALL)
+        ]
+        assert cells == [(ips[i] or "-").replace("<", "&lt;").replace(">", "&gt;") for i in expected]
+
+
+def test_ip_sort_is_global_across_pages(client, db_engine):
+    import re
+
+    with get_session(db_engine) as session:
+        for i in range(60, 0, -1):
+            session.add(Device(mac_address=f"02:00:00:00:01:{i:02X}", device_type="network", ip_address=f"192.0.2.{i}"))
+    for page, expected in ((1, range(1, 51)), (2, range(51, 61)), (3, range(0))):
+        html = client.get(f"/api/v1/devices-table?sort=ip&order=asc&page={page}").text
+        assert re.findall(r"192\.0\.2\.(\d+)</span>", html) == [str(i) for i in expected]
+        if html.strip():
+            assert 'colspan="15"' in html
+
+
 def test_all_main_table_headers_offer_sort_links(client):
     import re
 
     html = client.get("/").text
-    headers = re.search(r"<thead>(.*?)</thead>", html, re.S)[1]
-    assert len(re.findall(r'class="sort-link"', headers)) == 13
+    headers = re.search(r"<thead>(.*?)</thead>", html, re.DOTALL)[1]
+    assert len(re.findall(r'class="sort-link"', headers)) == 14
+
+
+def test_manual_ble_inspection(client, db_engine, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src import ble_inspection
+
+    mac = "02:00:00:00:00:02"
+    with get_session(db_engine) as session:
+        session.add(Device(mac_address=mac, device_type="bluetooth", ble_metadata={"at": "2026-01-01T10:00:00+00:00"}))
+    inspect = AsyncMock(return_value=[{"name": "Battery", "characteristics": []}])
+    monkeypatch.setattr(ble_inspection, "inspect_device", inspect)
+    page = client.get("/devices/" + mac)
+    assert "Inspect BLE device" in page.text
+    url = f"/api/v1/devices/{mac}/ble-inspection"
+    assert client.post(url, data={"confirmed": "true"}).status_code == 403
+    headers = {"X-CSRFToken": client.cookies["csrftoken"]}
+    assert client.post(url, data={"confirmed": "false"}, headers=headers).status_code == 422
+    inspect.assert_not_called()
+    response = client.post(url, data={"confirmed": "true"}, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["services"][0]["name"] == "Battery"
+    inspect.assert_awaited_once_with(mac)
+
+
+def test_ble_inspection_rejects_non_ble(seeded_client):
+    mac = "AA:BB:CC:DD:EE:FF"
+    assert "Inspect BLE device" not in seeded_client.get("/devices/" + mac).text
+    response = seeded_client.post(
+        f"/api/v1/devices/{mac}/ble-inspection",
+        data={"confirmed": "true"},
+        headers={"X-CSRFToken": seeded_client.cookies["csrftoken"]},
+    )
+    assert response.status_code == 422
+
+
+def test_device_policy_api(client, db_engine):
+    mac = "02:00:00:00:00:09"
+    with get_session(db_engine) as session:
+        session.add(Device(mac_address=mac, device_type="bluetooth", ble_metadata={"address_type": "random"}))
+    assert "Privacy report" in client.get("/devices/" + mac).text
+    url = f"/api/v1/devices/{mac}/preferences"
+    headers = {"X-CSRFToken": client.cookies["csrftoken"]}
+    assert client.put(url, json={}).status_code == 403
+    assert client.put(url, json={"scale": 0}, headers=headers).status_code == 422
+    assert (
+        client.put(url, json={"profile": "phone", "battery": True, "threshold": 10}, headers=headers).status_code == 200
+    )
+    assert 'value="phone" selected' in client.get("/devices/" + mac).text
+    assert client.put(url, json={}, headers=headers).status_code == 200
+
+
+def test_preview_api(client):
+    from src.events.catalogue import SCANNER_FAILING
+
+    client.get("/alerts")
+    url = f"/api/v1/alerts/events/{SCANNER_FAILING}/preview"
+    headers = {"X-CSRFToken": client.cookies["csrftoken"]}
+    assert client.post(url, json={}).status_code == 403
+    assert client.post(url, json={"options": {"failures": -1}}, headers=headers).status_code == 422
+    assert client.post(url, json={}, headers=headers).json()["samples"] == 0
+
+
+def test_vendor_sort_includes_visible_fallbacks_across_pages(client, db_engine):
+    import re
+
+    with get_session(db_engine) as session:
+        for i in range(52):
+            session.add(
+                Device(
+                    mac_address=f"02:00:00:00:00:{i:02X}",
+                    device_type="bluetooth",
+                    vendor="Bravo" if i < 49 else None,
+                    ble_metadata={"companies": ["alpha (0x1234)"]} if i in (0, 50) else None,
+                    os_guess="Zulu" if i in (50, 51) else None,
+                )
+            )
+    for order, expected in (("asc", [50, *range(49), 51, 49]), ("desc", [51, *range(49), 50, 49])):
+        for prefix in ("/?", "/api/v1/devices-table?"):
+            html = "".join(client.get(f"{prefix}sort=vendor&order={order}&page={page}").text for page in (1, 2))
+            assert re.findall(r"<code>([^<]+)</code>", html) == [f"02:00:00:00:00:{i:02X}" for i in expected]
+
+
+def _bluetooth_device(db_engine, mac="02:00:00:00:00:03"):
+    with get_session(db_engine) as session:
+        session.add(Device(mac_address=mac, device_type="bluetooth", ble_metadata={"at": "2026-01-01T10:00:00+00:00"}))
+    return mac
+
+
+def _inspection_allowed(db_engine, mac):
+    with get_session(db_engine) as session:
+        return session.query(Device).filter_by(mac_address=mac).one().inspection_allowed
+
+
+def test_ble_inspection_permission_is_remembered(client, db_engine, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src import ble_inspection
+
+    mac = _bluetooth_device(db_engine)
+    inspect = AsyncMock(return_value=[])
+    monkeypatch.setattr(ble_inspection, "inspect_device", inspect)
+    client.get("/")  # the CSRF cookie
+    headers = {"X-CSRFToken": client.cookies["csrftoken"]}
+    url = f"/api/v1/devices/{mac}/ble-inspection"
+    permission = f"/api/v1/devices/{mac}/inspection-permission"
+    assert "checked" not in client.get("/devices/" + mac).text.split('id="ble-inspection"')[1].split("</form>")[0]
+
+    assert client.post(url, headers=headers).status_code == 422  # nothing remembered yet
+    assert client.post(url, data={"confirmed": "true"}, headers=headers).status_code == 200
+    assert _inspection_allowed(db_engine, mac) is True  # confirming is remembered
+    assert client.post(url, headers=headers).status_code == 200  # so it is not asked again
+    assert " checked" in client.get("/devices/" + mac).text.split('id="ble-inspection"')[1].split("</form>")[0]
+
+    assert client.put(permission, json={"allowed": False}, headers=headers).json() == {"allowed": False}
+    assert client.post(url, headers=headers).status_code == 422
+    assert client.put(permission, json={"allowed": None}, headers=headers).json() == {"allowed": None}
+    assert _inspection_allowed(db_engine, mac) is None
+    assert client.put(permission, json={"allowed": "yes"}, headers=headers).status_code == 422
+    assert (
+        client.put(
+            "/api/v1/devices/02:00:00:00:99:99/inspection-permission", json={"allowed": True}, headers=headers
+        ).status_code
+        == 404
+    )
+
+
+def test_ble_inspection_allowed_by_default(client, db_engine, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src import api, ble_inspection
+    from src.config import AppConfig
+
+    config = AppConfig()
+    config.scan.ble_inspection_allowed_by_default = True
+    monkeypatch.setattr(api, "_runtime_config", config)
+    monkeypatch.setattr(ble_inspection, "inspect_device", AsyncMock(return_value=[]))
+    client.get("/")  # the CSRF cookie
+    headers = {"X-CSRFToken": client.cookies["csrftoken"]}
+    fresh = _bluetooth_device(db_engine)
+    declined = _bluetooth_device(db_engine, "02:00:00:00:00:04")
+
+    assert (
+        client.put(
+            f"/api/v1/devices/{declined}/inspection-permission", json={"allowed": False}, headers=headers
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/v1/devices/{fresh}/ble-inspection", headers=headers).status_code == 200  # the default
+    assert (
+        client.post(f"/api/v1/devices/{declined}/ble-inspection", headers=headers).status_code == 422
+    )  # its own decision
+    assert " checked" in client.get("/devices/" + fresh).text.split('id="ble-inspection"')[1].split("</form>")[0]

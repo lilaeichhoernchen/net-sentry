@@ -31,6 +31,7 @@ from typing import Any
 
 from src.models import RadioCapture
 from src.radio_diagnostics import CaptureDiagnostics
+from src.scan_health import report_failure
 from src.wifi_metadata import merge_metadata, observe_wifi_packet
 
 logger = logging.getLogger(__name__)
@@ -249,20 +250,24 @@ def scan_monitor_mode(
         logger.warning(
             "scapy not installed. Install with: pip install net-sentry[monitor]. Monitor mode scanning disabled."
         )
+        report_failure("scapy is not installed")
         return []
 
     problem = _interface_problem(interface)
     if problem:
         logger.warning("Monitor mode scanning skipped: %s.", problem)
+        report_failure(problem)
         return []
 
     try:
         return _capture_frames(interface, duration_seconds, channel_hop, hop_interval_seconds, should_stop)
     except PermissionError:
         logger.error("Monitor mode requires Npcap permissions on Windows, or root/CAP_NET_RAW on Linux.")
+        report_failure("no permission to capture")
         return []
     except Exception:
         logger.exception("Monitor mode capture failed on interface %s", interface)
+        report_failure(f"capture failed on {interface}")
         return []
 
 
@@ -337,7 +342,7 @@ def _track_probed_ssid(
 ) -> None:
     """Append ssid to the probed_ssids list when the frame is a probe request."""
     if frame_type == "probe_request":
-        ssid_key = ssid if ssid else ""
+        ssid_key = ssid or ""
         if ssid_key not in devices[src_mac].probed_ssids:
             devices[src_mac].probed_ssids.append(ssid_key)
 
@@ -450,6 +455,7 @@ def _capture_frames(
             )
     except OSError:
         logger.exception("Cannot open interface %s", interface)
+        report_failure(f"cannot open interface {interface}")
         return MonitorCapture([], diagnostics.finish(failed=True))
 
     logger.info("Monitor mode capture complete: %d unique devices", len(devices))
@@ -478,14 +484,14 @@ def scan_probe_requests(
     devices = scan_monitor_mode(interface=interface, duration_seconds=duration_seconds, channel_hop=False)
     probe_records: list[ProbeRequest] = []
     for dev in devices:
-        for ssid in dev.probed_ssids:
-            probe_records.append(
-                ProbeRequest(
-                    mac_address=dev.mac_address,
-                    probed_ssid=ssid,
-                    signal_dbm=dev.signal_dbm,
-                    scan_time=dev.scan_time,
-                )
+        probe_records.extend(
+            ProbeRequest(
+                mac_address=dev.mac_address,
+                probed_ssid=ssid,
+                signal_dbm=dev.signal_dbm,
+                scan_time=dev.scan_time,
             )
+            for ssid in dev.probed_ssids
+        )
     logger.info("Probe request scan: %d unique (mac, ssid) pairs", len(probe_records))
     return probe_records

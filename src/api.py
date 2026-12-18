@@ -11,21 +11,31 @@ Provides:
 - Device detail page at /devices/{mac}
 """
 
-import csv
-import io
 import json
 import logging
+import platform
 import re
 import secrets
 import stat
 import uuid
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.responses import (
@@ -34,23 +44,24 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
-    StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
 from prometheus_client import generate_latest
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from pydantic import BaseModel, Field, StrictBool
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
-from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+from starlette.datastructures import URL
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
 from starlette.types import ASGIApp
 
+from src import device_settings, filter_routes, history_routes
 from src.auth import (
     ACCESS_COOKIE_NAME,
     authenticate_user,
@@ -62,21 +73,51 @@ from src.auth import (
     require_auth,
     require_ui_auth,
 )
-from src.categorizer import CATEGORY_LABELS, get_category_icon, get_category_label
+from src.categorizer import get_category_icon, get_category_label
+from src.dashboard_query import _NOT_MERGED as _NOT_MERGED
+from src.dashboard_query import _dashboard_context as _dashboard_context
+from src.dashboard_query import _devices_with_latest as _devices_with_latest
+from src.dashboard_query import _ping_loss_order as _ping_loss_order
 from src.database import get_session, init_database, purge_old_windows
+from src.device_addresses import addresses_by_mac
+from src.device_filter import DeviceFilter
+from src.device_filter import options as filter_options
+from src.device_filter import requested as filter_requested
+from src.device_serialization import _build_timeline_api_entries as _build_timeline_api_entries
+from src.device_serialization import _serialize_device as _serialize_device
+from src.device_serialization import _serialize_devices as _serialize_devices
+from src.device_serialization import _serialize_window as _serialize_window
 from src.device_status import TRUST_STATUSES, TrustStatusKey, get_trust_status
-from src.export_utils import sanitize_csv_value
+from src.events.catalogue import (
+    ARP_SPOOFING,
+    BY_KEY,
+    DNS_CHANGED,
+    EVIL_TWIN,
+    GROUPS,
+    KIND_PREFIX,
+    SECOND_DHCP,
+    SPECS,
+    is_hidden_ssid,
+)
+from src.events.engine import ROUTER_PARTS
+from src.events.store import forget, general_setting, resolve, save_event, save_general
+from src.events.wifi import LEVEL_NAMES, security_level
+from src.history import queries as history
 from src.identity import describe as identity_rows
 from src.models import (
     Device,
+    EventState,
     NearbyDevice,
     NearbyScan,
+    NearbyWatch,
     Notification,
     PresenceWatch,
     RadioCapture,
     RadioEvent,
+    SavedFilter,
     VisibilityWindow,
 )
+from src.nearby_notifications import ANY_DEVICE, create_nearby_test, display_name, is_muted
 from src.notification_channels import (
     CHANNEL_LABELS,
     CHANNELS,
@@ -95,16 +136,23 @@ from src.notification_channels import (
 )
 from src.notifications import (
     EVALUATE_INTERVAL_SECONDS,
+    NotificationBatch,
+    clock_marker,
     create_test_notification,
     evaluate_notifications,
     initialise_watch,
     serialize_notification,
 )
+from src.number_format import compact_loss, compact_number
 from src.oui_lookup import is_randomized_mac
 from src.port_scanner import decode_open_ports
 from src.presence_calendar import as_naive_utc, device_presence
 from src.radio_diagnostics import import_radar_events
+from src.service_probe import split_services
 from src.tracing import instrument_fastapi
+from src.udp_scanner import decode_udp_ports
+from src.web_dependencies import _DEVICE_NOT_FOUND, AuthUser, DbSession, NearbyIdentity, UiAuthUser, limiter
+from src.web_dependencies import get_db as get_db
 from src.web_port_scan import can_scan
 from src.web_port_scan import web_port_scan as _web_port_scan
 from src.wifi_metadata import load_metadata
@@ -114,12 +162,18 @@ logger = logging.getLogger(__name__)
 # Template directory
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(_TEMPLATE_DIR))
+templates.env.filters["presence_decision"] = device_settings.decision
 templates.env.filters["open_ports"] = decode_open_ports
+templates.env.filters["udp_ports"] = decode_udp_ports
+templates.env.filters["tcp_services"] = lambda found: split_services(found)[0]
+templates.env.filters["udp_services"] = lambda found: split_services(found)[1]
 templates.env.filters["can_scan"] = can_scan
 templates.env.filters["category_label"] = get_category_label
 templates.env.filters["category_icon"] = get_category_icon
 templates.env.filters["trust_status"] = get_trust_status
 templates.env.filters["identity_rows"] = identity_rows
+templates.env.filters["compact_number"] = compact_number
+templates.env.globals["compact_loss"] = compact_loss
 
 
 def _static_text(relative_path: str) -> Markup:
@@ -162,6 +216,33 @@ templates.env.filters["time_marker"] = _time_marker
 templates.env.filters["epoch"] = lambda value: _utc_value(value).timestamp()
 templates.env.filters["iso_utc"] = lambda value: _utc_value(value).isoformat()
 templates.env.filters["port_label"] = lambda port: port.label
+
+
+def _span(value: timedelta | None) -> str:
+    """A length of time in words: "45 s", "12 min", "3 h 5 min", "2 d 4 h"."""
+    if value is None:
+        return "–"
+    seconds = int(value.total_seconds())
+    if seconds < 60:
+        return f"{max(0, seconds)} s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} h" + (f" {minutes % 60} min" if minutes % 60 else "")
+    return f"{hours // 24} d" + (f" {hours % 24} h" if hours % 24 else "")
+
+
+templates.env.filters["span"] = _span
+
+
+def _inspection_default() -> bool:
+    """scan.ble_inspection_allowed_by_default: devices without their own decision count as allowed."""
+    return bool(_runtime_config and _runtime_config.scan.ble_inspection_allowed_by_default)
+
+
+templates.env.globals["inspection_default"] = _inspection_default
 templates.env.globals["TRUST_STATUSES"] = TRUST_STATUSES
 
 # Module-level engine reference (set during lifespan)
@@ -175,11 +256,13 @@ _PHOTOS_DIR = Path("data/photos")
 NOTIFICATIONS_ENABLED = True
 
 # Shared string constants
-_DEVICE_NOT_FOUND = "Device not found"
-_DASHBOARD_PAGE_SIZE = 50
+_NEARBY_NOT_FOUND = "Nearby device not found"
+_ALERT_NOT_FOUND = "Unknown alert"
+_MAX_LISTED_ACCESS_POINTS = 1000
 DashboardSort = Literal[
     "recent",
     "mac",
+    "ip",
     "type",
     "category",
     "name",
@@ -194,9 +277,6 @@ DashboardSort = Literal[
     "status",
 ]
 _MAX_PRESENCE_RANGE = timedelta(days=371)
-
-# Rate limiter (key by client IP)
-limiter = Limiter(key_func=get_remote_address)
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -379,6 +459,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         database_url = _runtime_config.database.url if _runtime_config is not None else None
         owned_engine = init_database(database_url)
         _engine = owned_engine
+    app.state.engine = _engine
     logger.info("API server started, database initialized")
 
     # Start background data-retention/vacuum job and the notification evaluator
@@ -450,6 +531,7 @@ def set_engine(engine: Any) -> None:
     """Set the database engine (used in tests and from main)."""
     global _engine  # noqa: PLW0603
     _engine = engine
+    app.state.engine = engine
 
 
 def configure_app(config: Any) -> None:
@@ -513,20 +595,6 @@ if _STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
 
-def get_db() -> Generator[Session]:
-    """Dependency: provide a database session."""
-    if _engine is None:
-        raise RuntimeError("Database not initialized")
-    with get_session(_engine) as session:
-        yield session
-
-
-# Reusable dependency type aliases (Annotated pattern — FastAPI best practice)
-DbSession = Annotated[Session, Depends(get_db)]
-AuthUser = Annotated[str | None, Depends(require_auth)]
-UiAuthUser = Annotated[str | None, Depends(require_ui_auth)]
-
-
 # ---------------------------------------------------------------------------
 # Auth-aware API documentation
 # ---------------------------------------------------------------------------
@@ -566,26 +634,75 @@ def start_port_scan(
     request: Request,
     background_tasks: BackgroundTasks,
     session: DbSession,
-    mac_address: str | None = None,
-    full: Annotated[bool, Query(description="Scan all 65,535 TCP ports of one device.")] = False,
+    mac_address: Annotated[list[str] | None, Query(description="Devices to scan; all devices when left out.")] = None,
+    full: Annotated[bool, Query(description="Scan all 65,535 TCP ports of the given devices.")] = False,
+    identify: Annotated[
+        bool, Query(description="Read what answers on the open TCP ports of the given devices instead of scanning.")
+    ] = False,
+    udp: Annotated[
+        bool, Query(description="Probe UDP ports (the shortlist, or all with full=true) instead of TCP.")
+    ] = False,
+    mode: Annotated[
+        Literal["replace", "merge"],
+        Query(description="replace: the scan result replaces the stored ports; merge: keep the ports found earlier."),
+    ] = "replace",
     _user: AuthUser = None,
 ) -> dict[str, Any]:
-    """Queue a scan of one known device, or all devices with usable IPs.
+    """Queue a scan of the given known devices, or of all devices with usable IPs.
 
-    With ``full=true`` (one device only), every TCP port is probed instead of the
-    configured shortlist; progress is reported in ``ports_done``/``ports_total``.
+    With ``full=true`` (given devices only), every TCP port is probed instead of the configured shortlist, one device
+    after the other; progress over all of them is reported in ``ports_done``/``ports_total``.
     """
-    if full and mac_address is None:
-        raise HTTPException(status_code=422, detail="A full port scan needs one device (mac_address)")
+    if full and not mac_address:
+        raise HTTPException(status_code=422, detail="A full port scan needs the devices to scan (mac_address)")
+    if identify:
+        query = session.query(Device).filter(_NOT_MERGED)
+        if mac_address:
+            query = query.filter(Device.mac_address.in_(mac_address))
+        return _queue_identify(query.all(), background_tasks)
+    query = session.query(Device)
+    query = query.filter(Device.mac_address.in_(mac_address)) if mac_address else query.filter(_NOT_MERGED)
+    devices = query.all()
+    if mac_address and not devices:
+        raise HTTPException(status_code=404, detail=_DEVICE_NOT_FOUND)
+    return _queue_port_scan(session, devices, full, background_tasks, merge=mode == "merge", udp=udp)
+
+
+def _queue_identify(devices: list[Device], background_tasks: BackgroundTasks) -> dict[str, Any]:
+    """Reserve the one job for reading what answers on the open TCP ports of the devices that have some."""
     from src.config import load_config
 
-    query = session.query(Device)
-    if mac_address is not None:
-        query = query.filter_by(mac_address=mac_address)
-    devices = query.all()
-    if mac_address is not None and not devices:
-        raise HTTPException(status_code=404, detail=_DEVICE_NOT_FOUND)
-    targets = [(d.mac_address, d.ip_address) for d in devices if d.ip_address and can_scan(d.ip_address)]
+    targets = [
+        (d.mac_address, d.ip_address)
+        for d in devices
+        if d.ip_address and (d.open_ports or d.open_udp_ports) and can_scan(d.ip_address)
+    ]
+    if not targets:
+        raise HTTPException(status_code=422, detail="No devices with open ports to look at. Scan their ports first.")
+    config = load_config()
+    if _engine is None:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+    try:
+        status = _web_port_scan.reserve(len(targets), kind="identify")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    background_tasks.add_task(_web_port_scan.run_identify, _engine, targets, config.port_scan, config.scan.gap_seconds)
+    return status
+
+
+def _queue_port_scan(
+    session: Session,
+    devices: list[Device],
+    full: bool,
+    background_tasks: BackgroundTasks,
+    merge: bool = False,
+    udp: bool = False,
+) -> dict[str, Any]:
+    """Reserve the one port-scan job for the devices with a usable IP address and start it after the response."""
+    from src.config import load_config
+
+    scannable = [d for d in devices if d.ip_address and can_scan(d.ip_address)]
+    targets = [(d.mac_address, d.ip_address) for d in scannable if d.ip_address]
     if not targets:
         raise HTTPException(status_code=422, detail="No devices with a usable IP address to scan")
     config = load_config()
@@ -593,23 +710,27 @@ def start_port_scan(
     if _engine is None:
         raise HTTPException(status_code=503, detail="Database not initialized")
     try:
-        status = _web_port_scan.reserve(len(targets), full=full)
+        status = _web_port_scan.reserve(len(targets), full=full, udp=udp)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if full:
-        background_tasks.add_task(_web_port_scan.run_full, _engine, targets[0], settings, config.scan.gap_seconds)
+        background_tasks.add_task(
+            _web_port_scan.run_full, _engine, targets, settings, config.scan.gap_seconds, merge, udp
+        )
+        return status
+    if udp:  # UDP scans are not retried after a restart
+        background_tasks.add_task(_web_port_scan.run, _engine, targets, settings, config.scan.gap_seconds, merge, True)
         return status
     requested_at = datetime.now(UTC)
-    for device in devices:
-        if device.ip_address and can_scan(device.ip_address):
-            device.port_scan_requested_at = requested_at
-            device.keep_activity_time()
+    for device in scannable:
+        device.port_scan_requested_at = requested_at
+        device.keep_activity_time()
     try:
         session.commit()  # Background workers use their own sessions.
     except Exception:
         _web_port_scan.cancel_reservation()
         raise
-    background_tasks.add_task(_web_port_scan.run, _engine, targets, settings, config.scan.gap_seconds)
+    background_tasks.add_task(_web_port_scan.run, _engine, targets, settings, config.scan.gap_seconds, merge)
     return status
 
 
@@ -632,7 +753,7 @@ def health_check() -> dict[str, Any]:
     try:
         if _engine is not None:
             with get_session(_engine) as session:
-                count = session.query(func.count(Device.id)).scalar()
+                count = session.query(func.count(Device.id)).filter(_NOT_MERGED).scalar()
                 status["database"] = {"connected": True, "device_count": count}
         else:
             status["database"] = {"connected": False}
@@ -667,6 +788,10 @@ def _safe_local_redirect(value: str | None) -> str:
         return "/radio"
     if value == "/nearby":
         return "/nearby"
+    if value == "/alerts":
+        return "/alerts"
+    if value == "/internet":
+        return "/internet"
     return "/"
 
 
@@ -751,7 +876,7 @@ def list_devices(
     Returns:
         Paginated device list.
     """
-    query = session.query(Device)
+    query = session.query(Device).filter(_NOT_MERGED)
     if device_type:
         query = query.filter(Device.device_type == device_type)
 
@@ -763,7 +888,7 @@ def list_devices(
         "page": page,
         "page_size": page_size,
         "pages": (total + page_size - 1) // page_size if page_size else 0,
-        "devices": [_serialize_device(d) for d in devices],
+        "devices": _serialize_devices(session, devices),
     }
 
 
@@ -796,9 +921,70 @@ def get_device(
         .first()
     )
 
-    result = _serialize_device(device)
+    result = _serialize_devices(session, [device])[0]
     result["latest_window"] = _serialize_window(latest_window) if latest_window else None
     return result
+
+
+@v1.post("/devices/{mac_address}/ble-inspection")
+@limiter.limit("4/minute")
+async def inspect_ble_device(
+    request: Request,
+    mac_address: str,
+    session: DbSession,
+    confirmed: Annotated[bool, Form()] = False,
+    _user: AuthUser = None,
+) -> JSONResponse:
+    """Inspect one known BLE device on demand. Only enrolled battery levels are retained.
+
+    The operator confirms that they own the device or may inspect it, unless that is already remembered for it
+    (or allowed by default). Confirming is remembered.
+    """
+    from src.ble_inspection import InspectionBusyError, InspectionError, inspect_device, inspection_allowed
+
+    if request.scope.get("synthetic_demo") or (_runtime_config and not _runtime_config.scan.ble_enabled):
+        raise HTTPException(403, "BLE inspection is disabled.")
+    device = session.query(Device).filter(_NOT_MERGED, Device.mac_address == mac_address).first()
+    if device is None:
+        raise HTTPException(404, _DEVICE_NOT_FOUND)
+    if not confirmed and not inspection_allowed(device, _inspection_default()):
+        raise HTTPException(422, "Confirm that you own this device or have permission to inspect it.")
+    if device.device_type != "bluetooth" or not device.ble_metadata:
+        raise HTTPException(422, "A BLE advertisement for this address is required.")
+    try:
+        services = await inspect_device(mac_address)
+    except InspectionBusyError:
+        raise HTTPException(409, "A BLE inspection is already running. Try again when it finishes.") from None
+    except InspectionError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    session.refresh(device)
+    if confirmed:
+        device.inspection_allowed = True
+    device_settings.store_battery(session, device, services)
+    return JSONResponse({"services": services}, headers={"Cache-Control": "no-store"})
+
+
+class InspectionPermission(BaseModel):
+    """Whether the operator owns the device or may inspect it; null goes back to the configured default."""
+
+    allowed: StrictBool | None
+
+
+@v1.put("/devices/{mac_address}/inspection-permission", responses={404: {"description": "Device not found"}})
+@limiter.limit("60/minute")
+def set_inspection_permission(
+    request: Request,
+    mac_address: str,
+    body: InspectionPermission,
+    session: DbSession,
+    _user: AuthUser = None,
+) -> dict[str, bool | None]:
+    """Remember (or forget) that this device may be inspected over Bluetooth."""
+    device = session.query(Device).filter(_NOT_MERGED, Device.mac_address == mac_address).first()
+    if device is None:
+        raise HTTPException(404, _DEVICE_NOT_FOUND)
+    device.inspection_allowed = body.allowed
+    return {"allowed": body.allowed}
 
 
 @v1.get("/devices/{mac_address}/windows", responses={404: {"description": "Device not found"}})
@@ -1046,6 +1232,392 @@ def send_test_notification(
     return {**serialize_notification(notification), "results": results}
 
 
+def _serialize_nearby_watch(watch: NearbyWatch | None) -> dict[str, Any] | None:
+    if watch is None:
+        return None
+    channels, topic = decode_channels(watch.channels)
+    return {
+        "notify_new": watch.notify_new,
+        "notify_return": watch.notify_return,
+        "away_minutes": watch.away_minutes,
+        "cooldown_minutes": watch.cooldown_minutes,
+        "channels": channels,
+        "ntfy_topic": topic,  # None = default from config.yaml
+        "timezone": watch.timezone,
+    }
+
+
+@v1.get("/nearby/notifications")
+def get_nearby_notifications(
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Return the notification settings for nearby devices (``watch`` is null when switched off)."""
+    return {"watch": _serialize_nearby_watch(session.get(NearbyWatch, ANY_DEVICE))}
+
+
+@v1.put("/nearby/notifications")
+@limiter.limit("60/minute")
+def put_nearby_notifications(
+    request: Request,
+    notify_new: Annotated[bool, Form()] = False,
+    notify_return: Annotated[bool, Form()] = False,
+    away_minutes: Annotated[int, Form(ge=0, le=1440)] = 5,
+    cooldown_minutes: Annotated[int, Form(ge=0, le=1440)] = 0,
+    channels: Annotated[list[str] | None, Form(description="toast, ntfy, webhook and/or mqtt")] = None,
+    ntfy_topic: Annotated[str | None, Form(max_length=64)] = None,
+    timezone: Annotated[str | None, Form(max_length=64, description="Browser time zone, e.g. Europe/Berlin")] = None,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Switch on or change notifications for any nearby device becoming visible."""
+    if not notify_new and not notify_return:
+        raise HTTPException(status_code=422, detail="Choose at least one notification, or turn notifications off")
+    spec = _channel_spec(channels or [TOAST], ntfy_topic)
+    watch = session.get(NearbyWatch, ANY_DEVICE)
+    if watch is None:
+        watch = NearbyWatch(identity=ANY_DEVICE, suppressed_count=0)
+        session.add(watch)
+    watch.notify_new = notify_new
+    watch.notify_return = notify_return
+    watch.away_minutes = away_minutes
+    watch.cooldown_minutes = cooldown_minutes
+    watch.channels = spec
+    watch.timezone = valid_timezone(timezone) or watch.timezone
+    session.commit()
+    return {"watch": _serialize_nearby_watch(watch)}
+
+
+@v1.delete("/nearby/notifications")
+@limiter.limit("60/minute")
+def delete_nearby_notifications(
+    request: Request,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Switch off notifications for nearby devices."""
+    session.query(NearbyWatch).filter_by(identity=ANY_DEVICE).delete()
+    session.commit()
+    return {"watch": None}
+
+
+@v1.post("/nearby/notifications/test")
+@limiter.limit("20/minute")
+def send_nearby_test_notification(
+    request: Request,
+    channels: Annotated[list[str] | None, Form(description="Channels to test; default: the saved ones")] = None,
+    ntfy_topic: Annotated[str | None, Form(max_length=64)] = None,
+    timezone: Annotated[str | None, Form(max_length=64)] = None,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Send a nearby test notification to the given (or saved) channels and report each result."""
+    return _send_nearby_test(session, session.get(NearbyWatch, ANY_DEVICE), channels, ntfy_topic, timezone)
+
+
+def _send_nearby_test(
+    session: Session,
+    watch: NearbyWatch | None,
+    channels: list[str] | None,
+    ntfy_topic: str | None,
+    timezone: str | None,
+    device: NearbyDevice | None = None,
+) -> dict[str, Any]:
+    saved = watch.channels if watch else TOAST
+    spec = _channel_spec(channels, ntfy_topic) if channels else saved
+    zone = valid_timezone(timezone) or (watch.timezone if watch else None)
+    notification = create_nearby_test(session, datetime.now(UTC), spec, zone, device)
+    session.commit()
+    results = deliver(outgoing(notification), _notification_config())
+    notification.delivery = format_results(results)
+    session.commit()
+    return {**serialize_notification(notification), "results": results}
+
+
+def _nearby_device(session: Session, identity: str) -> NearbyDevice:
+    device = session.get(NearbyDevice, identity)
+    if device is None:
+        raise HTTPException(status_code=404, detail=_NEARBY_NOT_FOUND)
+    return device
+
+
+def _nearby_mode(watch: NearbyWatch | None) -> str:
+    """``default`` (follow the any-device setting), ``own`` or ``never``."""
+    if watch is None:
+        return "default"
+    return "never" if is_muted(watch) else "own"
+
+
+@v1.get("/nearby/devices/{identity}/notifications", responses={404: {"description": "Nearby device not found"}})
+def get_nearby_device_notifications(
+    identity: NearbyIdentity,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Return one nearby device's setting: ``mode`` is default, own or never."""
+    _nearby_device(session, identity)
+    watch = session.get(NearbyWatch, identity)
+    mode = _nearby_mode(watch)
+    return {"mode": mode, "watch": _serialize_nearby_watch(watch) if mode == "own" else None}
+
+
+@v1.put("/nearby/devices/{identity}/notifications", responses={404: {"description": "Nearby device not found"}})
+@limiter.limit("60/minute")
+def put_nearby_device_notifications(
+    request: Request,
+    identity: NearbyIdentity,
+    mode: Annotated[Literal["default", "own", "never"], Form()],
+    away_minutes: Annotated[int, Form(ge=0, le=1440)] = 5,
+    cooldown_minutes: Annotated[int, Form(ge=0, le=1440)] = 0,
+    channels: Annotated[list[str] | None, Form(description="toast, ntfy, webhook and/or mqtt")] = None,
+    ntfy_topic: Annotated[str | None, Form(max_length=64)] = None,
+    timezone: Annotated[str | None, Form(max_length=64, description="Browser time zone, e.g. Europe/Berlin")] = None,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Let one nearby device follow the any-device setting, use its own, or never notify."""
+    _nearby_device(session, identity)
+    watch = session.get(NearbyWatch, identity)
+    if mode == "default":
+        if watch is not None:
+            session.delete(watch)
+        session.commit()
+        return {"mode": mode, "watch": None}
+    spec = _channel_spec(channels or [TOAST], ntfy_topic) if mode == "own" else TOAST
+    if watch is None:
+        watch = NearbyWatch(identity=identity, suppressed_count=0)
+        session.add(watch)
+    watch.notify_new = False  # a listed device has been seen before
+    watch.notify_return = mode == "own"
+    watch.away_minutes = away_minutes
+    watch.cooldown_minutes = cooldown_minutes
+    watch.channels = spec
+    watch.timezone = valid_timezone(timezone) or watch.timezone
+    session.commit()
+    return {"mode": mode, "watch": _serialize_nearby_watch(watch) if mode == "own" else None}
+
+
+@v1.post("/nearby/devices/{identity}/notifications/test", responses={404: {"description": "Nearby device not found"}})
+@limiter.limit("20/minute")
+def send_nearby_device_test_notification(
+    request: Request,
+    identity: NearbyIdentity,
+    channels: Annotated[list[str] | None, Form(description="Channels to test; default: the saved ones")] = None,
+    ntfy_topic: Annotated[str | None, Form(max_length=64)] = None,
+    timezone: Annotated[str | None, Form(max_length=64)] = None,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Send a test notification naming one nearby device."""
+    device = _nearby_device(session, identity)
+    watch = session.get(NearbyWatch, identity) or session.get(NearbyWatch, ANY_DEVICE)
+    return _send_nearby_test(session, watch, channels, ntfy_topic, timezone, device)
+
+
+# ---------------------------------------------------------------------------
+# Alerts (see src/events)
+# ---------------------------------------------------------------------------
+class AlertsGeneralUpdate(BaseModel):
+    """Settings for all alerts; what is left out stays as it is."""
+
+    enabled: StrictBool | None = None
+    channels: list[str] | None = Field(default=None, max_length=len(CHANNELS))
+    ntfy_topic: str | None = Field(default=None, max_length=64)
+    timezone: str | None = Field(default=None, max_length=64)
+
+
+class AlertUpdate(AlertsGeneralUpdate):
+    """One alert. ``channels`` [] = use the default channels."""
+
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class AlertTest(BaseModel):
+    """Channels to test; left out or empty = the saved ones."""
+
+    channels: list[str] | None = Field(default=None, max_length=len(CHANNELS))
+    ntfy_topic: str | None = Field(default=None, max_length=64)
+    timezone: str | None = Field(default=None, max_length=64)
+
+
+def _known_alert(key: str) -> str:
+    if key not in BY_KEY:
+        raise HTTPException(status_code=404, detail=_ALERT_NOT_FOUND)
+    return key
+
+
+def _channels_value(spec: str | None) -> dict[str, Any] | None:
+    if spec is None:
+        return None
+    channels, topic = decode_channels(spec)
+    return {"channels": channels, "ntfy_topic": topic}
+
+
+def _serialize_alert(session: Session, key: str) -> dict[str, Any]:
+    setting = resolve(session, key)
+    return {
+        "key": key,
+        "title": setting.spec.title,
+        "enabled": setting.enabled,
+        "options": setting.options,
+        "own_channels": _channels_value(setting.own_channels),
+    }
+
+
+@v1.get("/wifi/access-points")
+def list_access_points(
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Access points seen so far, most recent first, for choosing your own networks on the Alerts page."""
+    last_seen = func.max(VisibilityWindow.last_seen)
+    rows = (
+        session.query(Device, last_seen)
+        .outerjoin(VisibilityWindow, VisibilityWindow.mac_address == Device.mac_address)
+        .filter(_NOT_MERGED, Device.device_type == "wifi_ap")
+        .group_by(Device.id)
+        .order_by(last_seen.is_(None), last_seen.desc(), Device.id)
+        .limit(_MAX_LISTED_ACCESS_POINTS)
+        .all()
+    )
+    found = []
+    for device, seen in rows:
+        level = security_level(device.authentication, device.encryption)
+        hidden = is_hidden_ssid(device.ssid)
+        found.append(
+            {
+                "mac_address": device.mac_address,
+                "ssid": None if hidden else device.ssid,
+                "hidden": hidden,
+                "vendor": device.vendor,
+                "channel": device.channel,
+                "security": LEVEL_NAMES[level] if level is not None else None,
+                "status": get_trust_status(device.trust_status).label if device.trust_status != "not_set" else None,
+                "last_seen": _utc_value(seen).isoformat() if seen else None,
+            }
+        )
+    return {"access_points": found}
+
+
+@v1.get("/alerts")
+def list_alerts(
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Every alert with its settings."""
+    enabled, channels, _ = general_setting(session)
+    return {
+        "enabled": enabled,
+        "default_channels": _channels_value(channels),
+        "alerts": [_serialize_alert(session, spec.key) for spec in SPECS],
+    }
+
+
+@v1.put("/alerts/settings")
+@limiter.limit("60/minute")
+def put_alert_settings(
+    request: Request,
+    update: AlertsGeneralUpdate,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Pause or resume all alerts, and set the default channels."""
+    enabled, channels, _ = general_setting(session)
+    if update.channels is not None:
+        channels = _channel_spec(update.channels, update.ntfy_topic)
+    if update.enabled is not None:
+        enabled = update.enabled
+    save_general(session, enabled, channels, valid_timezone(update.timezone))
+    session.commit()
+    return {"enabled": enabled, "default_channels": _channels_value(channels)}
+
+
+class AlertPreview(BaseModel):
+    options: dict[str, Any] = Field(default_factory=dict)
+    days: int = Field(default=1, ge=1, le=30)
+
+
+@v1.post("/alerts/events/{key}/preview")
+@limiter.limit("6/minute")
+def preview_alert(
+    request: Request, key: str, update: AlertPreview, session: DbSession, _user: AuthUser = None
+) -> dict[str, Any]:
+    from src.events.preview import preview
+
+    current = resolve(session, _known_alert(key))
+    try:
+        return preview(session, current, update.options, update.days)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@v1.put("/alerts/events/{key}", responses={404: {"description": "Unknown alert"}})
+@limiter.limit("120/minute")
+def put_alert(
+    request: Request,
+    key: str,
+    update: AlertUpdate,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Switch one alert on or off and change its options."""
+    current = resolve(session, _known_alert(key))
+    enabled = current.enabled if update.enabled is None else update.enabled
+    channels = current.own_channels
+    if update.channels is not None:
+        channels = _channel_spec(update.channels, update.ntfy_topic) if update.channels else None
+    try:
+        save_event(session, key, enabled, update.options, channels, valid_timezone(update.timezone))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    session.commit()
+    return _serialize_alert(session, key)
+
+
+@v1.delete("/alerts/events/{key}/memory", responses={404: {"description": "Unknown alert"}})
+@limiter.limit("30/minute")
+def reset_alert_memory(
+    request: Request,
+    key: str,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Make an alert forget what it learned (e.g. the trusted access points)."""
+    forget(session, _known_alert(key))
+    session.commit()
+    return {"forgotten": key}
+
+
+@v1.post("/alerts/events/{key}/test", responses={404: {"description": "Unknown alert"}})
+@limiter.limit("30/minute")
+def send_alert_test(
+    request: Request,
+    key: str,
+    test: AlertTest,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Send a sample of one alert and report each channel's result."""
+    setting = resolve(session, _known_alert(key))
+    spec = _channel_spec(test.channels, test.ntfy_topic) if test.channels else setting.channels
+    batch = NotificationBatch(session, datetime.now(UTC))
+    batch.add(
+        setting.spec.kind,
+        f"Test: {setting.spec.title}",
+        f"Sent at {clock_marker(batch.now)}. This is only a test. The real alert means: {setting.spec.summary}",
+        event_at=batch.now,
+        channels=spec,
+        timezone=valid_timezone(test.timezone) or setting.timezone,
+        priority=setting.options["priority"],
+    )
+    notification = batch.created[0]
+    session.commit()
+    results = deliver(outgoing(notification), _notification_config())
+    notification.delivery = format_results(results)
+    session.commit()
+    return {**serialize_notification(notification), "results": results}
+
+
 @v1.get("/notifications")
 @limiter.limit("240/minute")
 def list_notifications(
@@ -1190,7 +1762,7 @@ async def upload_device_photo(
     if supplied_suffix and supplied_suffix != suffix:
         raise HTTPException(status_code=415, detail="Filename extension does not match the uploaded image content")
 
-    _PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+    _PHOTOS_DIR.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240  # one cheap call; the upload itself streams
     safe_filename = f"{uuid.uuid4()}{suffix}"
     dest = _PHOTOS_DIR / safe_filename
 
@@ -1253,13 +1825,13 @@ def get_summary(
     Returns:
         Summary statistics.
     """
-    total_devices = session.query(func.count(Device.id)).scalar() or 0
+    total_devices = session.query(func.count(Device.id)).filter(_NOT_MERGED).scalar() or 0
 
     # Count by type
-    type_counts: dict[str, int] = {}
-    rows = session.query(Device.device_type, func.count(Device.id)).group_by(Device.device_type).all()
-    for device_type, count in rows:
-        type_counts[device_type] = count
+    rows = (
+        session.query(Device.device_type, func.count(Device.id)).filter(_NOT_MERGED).group_by(Device.device_type).all()
+    )
+    type_counts: dict[str, int] = dict(rows)
 
     # Active windows (seen in last 10 minutes)
     cutoff = datetime.now(UTC)
@@ -1282,97 +1854,6 @@ def get_summary(
 # ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
-def _ping_loss_order(model: type[Device] | type[VisibilityWindow], order: str) -> tuple[Any, ...]:
-    """Sort measured loss globally, with unknown outcomes last in both directions."""
-    loss = 100.0 * (model.ping_attempts - model.ping_replies) / func.nullif(model.ping_attempts, 0)
-    return ((model.ping_attempts > 0).desc(), loss.asc() if order == "asc" else loss.desc(), model.id.asc())
-
-
-def _dashboard_context(session: Session, page: int, sort: str, order: str) -> dict[str, Any]:
-    """Share ordering and pagination between full-page and fragment rendering."""
-    total = session.query(func.count(Device.id)).scalar() or 0
-    latest = aliased(VisibilityWindow)
-    latest_id = (
-        select(VisibilityWindow.id)
-        .where(VisibilityWindow.mac_address == Device.mac_address)
-        .order_by(VisibilityWindow.last_seen.desc(), VisibilityWindow.id.desc())
-        .limit(1)
-        .correlate(Device)
-        .scalar_subquery()
-    )
-    query = session.query(Device, latest).outerjoin(latest, latest.id == latest_id)
-    if sort == "ping_loss":
-        ordering = _ping_loss_order(Device, order)
-    elif sort == "recent":
-        ordering = (Device.updated_at.desc(), Device.id.asc())
-    else:
-        ordering = _device_column_order(latest, sort, order)
-    devices = query.order_by(*ordering).offset((page - 1) * _DASHBOARD_PAGE_SIZE).limit(_DASHBOARD_PAGE_SIZE).all()
-    rows = [{"device": device, "window": window} for device, window in devices]
-    return {
-        "total_devices": total,
-        "devices": rows,
-        "page": page,
-        "pages": (total + _DASHBOARD_PAGE_SIZE - 1) // _DASHBOARD_PAGE_SIZE,
-        "sort": sort,
-        "order": order,
-        "loss_sort_order": "asc" if sort == "ping_loss" and order == "desc" else "desc",
-        "now": datetime.now(UTC),
-        "watched_macs": {mac for (mac,) in session.query(PresenceWatch.mac_address).all()},
-    }
-
-
-def _device_column_order(latest: Any, sort: str, order: str) -> tuple[Any, ...]:
-    """Use underlying values, not formatted ages, badges, or percentage text."""
-    name = func.coalesce(
-        func.nullif(Device.device_name, ""), func.nullif(Device.ssid, ""), func.nullif(Device.hostname, "")
-    )
-    category = case(
-        *((Device.category == key, label) for key, label in CATEGORY_LABELS.items()),
-        else_=func.replace(Device.category, "_", " "),
-    )
-    ports = case(
-        (Device.open_ports.is_(None), None),
-        (Device.open_ports == "", 0),
-        else_=func.length(Device.open_ports) - func.length(func.replace(Device.open_ports, ",", "")) + 1,
-    )
-    scans = case(
-        (Device.ping_attempts > 0, Device.ping_replies),
-        (Device.device_type != "network", latest.scan_count),
-        else_=None,
-    )
-    signal = case((Device.device_type == "network", Device.ping_rtt_ms), else_=latest.signal_strength_dbm)
-    scan_status = case(
-        (Device.port_scan_requested_at.is_not(None), 2),
-        (Device.ip_address.contains(".") & ~Device.ip_address.contains(":"), 1),
-        else_=0,
-    )
-    values = {
-        "mac": func.lower(Device.mac_address),
-        "type": func.lower(Device.device_type),
-        "category": case((Device.category == "unknown", None), else_=func.lower(category)),
-        "name": func.lower(name),
-        "vendor": func.lower(func.nullif(Device.vendor, "")),
-        "signal": signal,
-        "last_seen": latest.last_seen,
-        "first_seen": latest.first_seen,
-        "scans": scans,
-        "ports": ports,
-        "port_scan": scan_status,
-        "status": case(
-            *((Device.trust_status == item.key, index) for index, item in enumerate(TRUST_STATUSES)),
-            else_=0,
-        ),
-    }
-    value = values[sort]
-    direction = value.asc() if order == "asc" else value.desc()
-    ordering = [value.is_not(None).desc(), direction, Device.id.asc()]
-    if sort == "signal":
-        # Milliseconds and dBm are different measurements, so keep their units grouped.
-        ordering.insert(1, case((Device.device_type == "network", 0), else_=1).asc())
-    return tuple(ordering)
-
-
 @app.get("/", response_class=HTMLResponse)
 def dashboard(
     request: Request,
@@ -1381,8 +1862,8 @@ def dashboard(
     order: Literal["asc", "desc"] = "desc",
     session: DbSession = None,  # type: ignore[assignment]
     _user: UiAuthUser = None,
-) -> HTMLResponse:
-    """Render the live dashboard.
+) -> StarletteResponse:
+    """Render the live dashboard, filtered as asked or by the saved default filter.
 
     Args:
         request: FastAPI request.
@@ -1391,10 +1872,23 @@ def dashboard(
     Returns:
         Rendered HTML dashboard.
     """
+    if not filter_requested(request.query_params):
+        default = session.query(SavedFilter).filter_by(is_default=True).first()
+        if default is not None and (query := DeviceFilter.from_query_string(default.query).query_string()):
+            ordering = "" if sort == "recent" and order == "desc" else f"&sort={sort}&order={order}"
+            return RedirectResponse(url=URL("/").replace(query=query + ordering), status_code=303)
+    device_filter = DeviceFilter.from_params(request.query_params)
+    saved = session.query(SavedFilter).order_by(func.lower(SavedFilter.name)).all()
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
-        context={**_dashboard_context(session, page, sort, order), "auth_enabled": is_auth_enabled()},
+        context={
+            **_dashboard_context(session, page, sort, order, device_filter),
+            "auth_enabled": is_auth_enabled(),
+            "filter_options": filter_options(session),
+            "saved_filters": saved,
+            "current_saved": next((f for f in saved if f.query == device_filter.query_string()), None),
+        },
     )
 
 
@@ -1420,12 +1914,207 @@ def devices_table_fragment(
     return templates.TemplateResponse(
         request=request,
         name="devices_table.html",
-        context=_dashboard_context(session, page, sort, order),
+        context=_dashboard_context(
+            session,
+            page,
+            sort,
+            order,
+            DeviceFilter.from_params(request.query_params),
+            restore=request.query_params.get("restore", ""),
+        ),
     )
 
 
 # ---------------------------------------------------------------------------
-# Device detail page (visibility windows UI)
+# Bulk actions on devices selected in the device table
+# ---------------------------------------------------------------------------
+BulkAction = Literal[
+    "hide",
+    "unhide",
+    "delete",
+    "port_scan",
+    "full_port_scan",
+    "udp_scan",
+    "full_udp_scan",
+    "identify_services",
+    "ble_inspection",
+    "inspection_allow",
+    "inspection_ask",
+    "merge_review",
+]
+
+
+class BulkRequest(BaseModel):
+    """Devices by MAC address, or every device matching a device-table filter (its query string)."""
+
+    action: BulkAction
+    macs: list[Annotated[str, Field(max_length=17)]] = Field(default_factory=list, max_length=5000)
+    filter: str | None = Field(default=None, max_length=2000)
+    # Bluetooth inspection and allowing it: the operator owns the devices or may inspect them.
+    confirmed: StrictBool = False
+    # Port scans: whether the result replaces the stored open ports or is added to them.
+    ports: Literal["replace", "merge"] = "replace"
+
+
+def _bulk_devices(session: Session, body: BulkRequest) -> list[Device]:
+    if body.filter is not None:
+        query, latest = _devices_with_latest(session)
+        rows = DeviceFilter.from_query_string(body.filter).apply(query, latest, datetime.now(UTC)).all()
+        return [device for device, _ in rows]
+    if not body.macs:
+        return []
+    return session.query(Device).filter(_NOT_MERGED, Device.mac_address.in_(set(body.macs))).all()
+
+
+@v1.post("/devices/bulk", responses={403: {"description": "Not allowed here"}, 409: {"description": "A scan runs"}})
+@limiter.limit("30/minute")
+async def bulk_devices(
+    request: Request,
+    response: StarletteResponse,
+    body: BulkRequest,
+    background_tasks: BackgroundTasks,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Hide, show again, delete or scan the selected devices.
+
+    ``hide`` keeps a device out of the table until it appears again; ``delete`` removes it with all its history.
+    The scans return the status of the one shared job: ``GET /port-scan`` or ``GET /ble-inspection`` follow it.
+    """
+    from src.ble_inspection import InspectionBusyError, inspection_allowed, inspection_job
+    from src.device_removal import delete_devices, hide_devices, unhide_devices
+
+    devices = _bulk_devices(session, body)
+    if not devices:
+        raise HTTPException(status_code=422, detail="No devices selected.")
+    macs = [device.mac_address for device in devices]
+    demo = bool(request.scope.get("synthetic_demo"))
+    if body.action == "merge_review":
+        from src.ble_lookalikes import MAX_LISTED
+
+        bluetooth = {d.mac_address for d in devices if d.device_type == "bluetooth"}
+        if not 2 <= len(bluetooth) <= MAX_LISTED:
+            raise HTTPException(422, f"Select between 2 and {MAX_LISTED} Bluetooth records to compare.")
+        ordered = dict.fromkeys(body.macs) if body.filter is None else sorted(bluetooth)
+        return {"action": body.action, "macs": [mac for mac in ordered if mac in bluetooth]}
+    if body.action in ("hide", "unhide", "delete"):
+        if body.action == "hide":
+            count = hide_devices(session, macs, datetime.now(UTC))
+        elif body.action == "unhide":
+            count = unhide_devices(session, macs)
+        else:
+            count = delete_devices(session, macs)
+        session.commit()
+        return {"action": body.action, "count": count}
+    if body.action in ("inspection_allow", "inspection_ask"):
+        allow = body.action == "inspection_allow"
+        if allow and not body.confirmed:
+            raise HTTPException(422, "Confirm that you own these devices or have permission to inspect them.")
+        bluetooth_devices = [d for d in devices if d.device_type == "bluetooth"]
+        if not bluetooth_devices:
+            raise HTTPException(422, "None of the selected devices is a Bluetooth device.")
+        for device in bluetooth_devices:
+            device.inspection_allowed = allow
+        session.commit()
+        return {
+            "action": body.action,
+            "count": len(bluetooth_devices),
+            "skipped": len(devices) - len(bluetooth_devices),
+        }
+    if body.action == "ble_inspection":
+        if demo or (_runtime_config and not _runtime_config.scan.ble_enabled):
+            raise HTTPException(403, "BLE inspection is disabled.")
+        default = _inspection_default()
+        candidates = [d for d in devices if d.device_type == "bluetooth" and d.ble_metadata]
+        # Without a confirmation only the devices already allowed (remembered or by default) are read.
+        permitted = candidates if body.confirmed else [d for d in candidates if inspection_allowed(d, default)]
+        if not body.confirmed and not permitted:
+            raise HTTPException(422, "Confirm that you own these devices or have permission to inspect them.")
+        if not candidates:
+            raise HTTPException(422, "None of the selected devices has a BLE advertisement to inspect.")
+        if body.confirmed:
+            for device in permitted:
+                device.inspection_allowed = True
+            session.commit()
+        targets = [(d.mac_address, d.device_name or d.hostname or d.mac_address) for d in permitted]
+        try:
+            owner = secrets.token_urlsafe(32)
+            status = inspection_job.start(targets, owner)
+            response.set_cookie(
+                "ble_job",
+                owner,
+                httponly=True,
+                samesite="strict",
+                secure=request.url.scheme == "https",
+                path="/api/v1/ble-inspection",
+            )
+        except InspectionBusyError:
+            raise HTTPException(409, "A BLE inspection is already running. Try again when it finishes.") from None
+        return {"action": body.action, "count": len(targets), "skipped": len(devices) - len(targets), "job": status}
+    if demo:
+        raise HTTPException(403, "Port scans are disabled in the demo.")
+    if body.action == "identify_services":
+        status = _queue_identify(devices, background_tasks)
+        return {
+            "action": body.action,
+            "count": status["total"],
+            "skipped": len(devices) - status["total"],
+            "job": status,
+        }
+    status = _queue_port_scan(
+        session,
+        devices,
+        body.action in ("full_port_scan", "full_udp_scan"),
+        background_tasks,
+        merge=body.ports == "merge",
+        udp=body.action in ("udp_scan", "full_udp_scan"),
+    )
+    return {"action": body.action, "count": status["total"], "skipped": len(devices) - status["total"], "job": status}
+
+
+class MergeRequest(BaseModel):
+    """Records to merge into the device: the same physical device under other (random) addresses."""
+
+    sources: list[Annotated[str, Field(max_length=17)]] = Field(min_length=1, max_length=500)
+
+
+@v1.post("/devices/{mac_address}/merge", responses={409: {"description": "The evidence rules the merge out"}})
+@limiter.limit("30/minute")
+def merge_devices(
+    request: Request,
+    mac_address: str,
+    body: MergeRequest,
+    session: DbSession = None,  # type: ignore[assignment]
+    _user: AuthUser = None,
+) -> dict[str, Any]:
+    """Merge the records into this device: their sightings move here and the records leave the device table.
+
+    Refused when any two of them were seen at the same time, which proves they are different devices.
+    """
+    from src.ble_lookalikes import MergeRefusedError, merge_into
+
+    try:
+        count = merge_into(session, mac_address, body.sources)
+    except MergeRefusedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.commit()
+    return {"merged": count, "into": mac_address}
+
+
+@v1.get("/ble-inspection")
+def ble_inspection_status(request: Request, _user: AuthUser = None) -> JSONResponse:
+    """Progress and results of the current or last Bluetooth inspection of several devices; never stored."""
+    from src.ble_inspection import InspectionError, inspection_job
+
+    try:
+        job = inspection_job.status(request.cookies.get("ble_job", ""))
+    except InspectionError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return JSONResponse(job, headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------------------
+# Device details
 # ---------------------------------------------------------------------------
 def _wifi_context(device: Device, session: Session) -> dict[str, Any]:
     metadata = load_metadata(device.wifi_metadata)
@@ -1492,17 +2181,45 @@ def device_detail_page(
     windows = windows_query.offset((page - 1) * page_size).limit(page_size).all()
     pages = (total_windows + page_size - 1) // page_size
     from src.device_match import find_similar_devices, last_seen_by_mac
+    from src.observations import evidence_context
 
     similar = find_similar_devices(session, device)
+    lookalikes = None
+    if device.device_type == "bluetooth" and not device.merged_into:
+        from src import ble_lookalikes
+
+        compare = request.query_params.get("compare")
+        selection = None
+        if compare is not None:
+            selection = set(compare.split(","))
+            if device.mac_address not in selection or not 2 <= len(selection) <= ble_lookalikes.MAX_LISTED:
+                raise HTTPException(422, "Choose Bluetooth records from the device table again.")
+        lookalikes = ble_lookalikes.find(session, device, selection)
+
+    from src.ble_inspection import inspection_allowed
 
     return templates.TemplateResponse(
         request=request,
         name="device_detail.html",
         context={
             "device": device,
+            "presence": evidence_context(device),
+            **device_settings.policy_context(session, device),
+            "ble_enabled": _runtime_config is None or _runtime_config.scan.ble_enabled,
+            "inspection_allowed": inspection_allowed(device, _inspection_default()),
             "similar_devices": similar,
+            "lookalikes": lookalikes,
+            "addresses": addresses_by_mac(session, [device.mac_address]).get(device.mac_address, []),
+            "merged_records": session.query(Device)
+            .filter_by(merged_into=device.mac_address)
+            .order_by(Device.updated_at.desc())
+            .limit(20)
+            .all(),
+            "merged_count": session.query(func.count(Device.id)).filter_by(merged_into=device.mac_address).scalar(),
+            "alias_days": _runtime_config.bluetooth_merge.alias_days if _runtime_config else 7,
             "similar_last_seen": last_seen_by_mac(session, [s.mac_address for s in similar]),
             "wifi": _wifi_context(device, session),
+            "has_history": history.has_device_history(session, device.mac_address),
             "watch": session.query(PresenceWatch).filter_by(mac_address=device.mac_address).first(),
             "channel_labels": CHANNEL_LABELS,
             "channel_status": channel_status(_notification_config()),
@@ -1679,202 +2396,10 @@ def login(
 
 
 # ---------------------------------------------------------------------------
-# Export endpoints
+# Randomized-MAC merge candidates
 # ---------------------------------------------------------------------------
 
-_DEVICE_CSV_FIELDS = [
-    "id",
-    "mac_address",
-    "device_type",
-    "vendor",
-    "device_name",
-    "ssid",
-    "hostname",
-    "ip_address",
-    "category",
-    "is_whitelisted",
-    "reconnect_count",
-    "created_at",
-    "updated_at",
-]
 
-_WINDOW_CSV_FIELDS = [
-    "id",
-    "mac_address",
-    "first_seen",
-    "last_seen",
-    "signal_strength_dbm",
-    "min_signal_dbm",
-    "max_signal_dbm",
-    "scan_count",
-    "ping_attempts",
-    "ping_replies",
-    "ping_loss_percent",
-    "ping_statistics_started_at",
-]
-
-
-@v1.get("/export/devices.csv")
-@limiter.limit("20/minute")
-def export_devices_csv(
-    request: Request,
-    session: DbSession = None,  # type: ignore[assignment]
-    _user: AuthUser = None,
-) -> StreamingResponse:
-    """Export all devices as CSV.
-
-    Args:
-        request: FastAPI request.
-        session: Database session.
-        _user: Authenticated user (or None if auth disabled).
-
-    Returns:
-        Streaming CSV response.
-    """
-    devices = session.query(Device).order_by(Device.updated_at.desc()).all()
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=_DEVICE_CSV_FIELDS, extrasaction="ignore")
-    writer.writeheader()
-    for d in devices:
-        writer.writerow({f: sanitize_csv_value(getattr(d, f, "")) for f in _DEVICE_CSV_FIELDS})
-    buf.seek(0)
-    return StreamingResponse(
-        iter([buf.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=devices.csv"},
-    )
-
-
-@v1.get("/export/devices.json")
-@limiter.limit("20/minute")
-def export_devices_json(
-    request: Request,
-    session: DbSession = None,  # type: ignore[assignment]
-    _user: AuthUser = None,
-) -> StreamingResponse:
-    """Export all devices as JSON.
-
-    Args:
-        request: FastAPI request.
-        session: Database session.
-        _user: Authenticated user (or None if auth disabled).
-
-    Returns:
-        Streaming JSON response.
-    """
-    devices = session.query(Device).order_by(Device.updated_at.desc()).all()
-    data = [_serialize_device(d) for d in devices]
-    content = json.dumps(data, indent=2, default=str)
-    return StreamingResponse(
-        iter([content]),
-        media_type="application/json",
-        headers={"Content-Disposition": "attachment; filename=devices.json"},
-    )
-
-
-@v1.get("/export/windows.csv")
-@limiter.limit("20/minute")
-def export_windows_csv(
-    request: Request,
-    mac_address: Annotated[str | None, Query(description="Filter by MAC address")] = None,
-    session: DbSession = None,  # type: ignore[assignment]
-    _user: AuthUser = None,
-) -> StreamingResponse:
-    """Export visibility windows as CSV.
-
-    Args:
-        request: FastAPI request.
-        mac_address: Optional filter by device MAC.
-        session: Database session.
-        _user: Authenticated user (or None if auth disabled).
-
-    Returns:
-        Streaming CSV response.
-    """
-    query = session.query(VisibilityWindow)
-    if mac_address:
-        query = query.filter_by(mac_address=mac_address)
-    windows = query.order_by(VisibilityWindow.last_seen.desc()).all()
-
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=_WINDOW_CSV_FIELDS, extrasaction="ignore")
-    writer.writeheader()
-    for w in windows:
-        writer.writerow({f: sanitize_csv_value(getattr(w, f, "")) for f in _WINDOW_CSV_FIELDS})
-    buf.seek(0)
-    return StreamingResponse(
-        iter([buf.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=windows.csv"},
-    )
-
-
-# ---------------------------------------------------------------------------
-# Timeline endpoint
-# ---------------------------------------------------------------------------
-@v1.get("/devices/{mac_address}/timeline", responses={404: {"description": "Device not found"}})
-@limiter.limit("100/minute")
-def get_device_timeline(
-    request: Request,
-    mac_address: str,
-    gap_minutes: Annotated[
-        int,
-        Query(
-            ge=1,
-            le=10080,
-            description="Minimum gap (minutes) between windows to be reported as a gap period.",
-        ),
-    ] = 60,
-    session: DbSession = None,  # type: ignore[assignment]
-    _user: AuthUser = None,
-) -> dict[str, Any]:
-    """Return all visibility windows for a device in chronological order.
-
-    Consecutive windows are compared; if the gap between ``last_seen`` of one
-    window and ``first_seen`` of the next exceeds *gap_minutes*, a synthetic
-    ``gap`` entry is inserted in the ``entries`` list so callers can render
-    absent periods distinctly.
-
-    Args:
-        request: FastAPI request (required by rate limiter).
-        mac_address: Device MAC address.
-        gap_minutes: Gap threshold in minutes.
-        session: Database session.
-
-    Returns:
-        ``{"mac_address": …, "first_seen": …, "last_seen": …, "total_windows": …,
-           "entries": [{type, …window_fields | gap_fields}]}``
-    """
-    device = session.query(Device).filter_by(mac_address=mac_address).first()
-    if device is None:
-        raise HTTPException(status_code=404, detail=_DEVICE_NOT_FOUND)
-
-    windows: list[VisibilityWindow] = (
-        session.query(VisibilityWindow)
-        .filter_by(mac_address=mac_address)
-        .order_by(VisibilityWindow.first_seen.asc())
-        .all()
-    )
-
-    entries = _build_timeline_api_entries(windows, gap_minutes * 60)
-
-    first_seen = windows[0].first_seen.isoformat() if windows else None
-    last_seen = windows[-1].last_seen.isoformat() if windows else None
-
-    return {
-        "mac_address": mac_address,
-        "device_name": device.device_name,
-        "first_seen": first_seen,
-        "last_seen": last_seen,
-        "total_windows": len(windows),
-        "gap_threshold_minutes": gap_minutes,
-        "entries": entries,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Randomized-MAC merge candidates endpoint
-# ---------------------------------------------------------------------------
 @v1.get("/devices/{mac_address}/merge-candidates", responses={404: {"description": "Device not found"}})
 @limiter.limit("30/minute")
 def get_merge_candidates(
@@ -1941,11 +2466,194 @@ def nearby_devices_page(
         .all()
     )
     latest = session.query(NearbyScan).order_by(NearbyScan.id.desc()).first()
+    watch = session.get(NearbyWatch, ANY_DEVICE)
+    identities = [device.identity for device in devices]
+    own = session.query(NearbyWatch).filter(NearbyWatch.identity.in_(identities))
     return templates.TemplateResponse(
         request=request,
         name="nearby.html",
-        context={"devices": devices, "latest": latest, "total": total, "page": page, "pages": pages},
+        context={
+            "devices": devices,
+            "latest": latest,
+            "linux_host": platform.system() == "Linux",
+            "linux_nearby": _notification_config().scan.linux_nearby_enabled,
+            "total": total,
+            "page": page,
+            "pages": pages,
+            "watch": watch,
+            "modes": {setting.identity: _nearby_mode(setting) for setting in own},
+            **_nearby_form_context(watch),
+        },
     )
+
+
+def _nearby_form_context(watch: NearbyWatch | None) -> dict[str, Any]:
+    """Values for templates/nearby_notify_fields.html."""
+    channels, topic = decode_channels(watch.channels) if watch else ([TOAST], None)
+    config = _notification_config()
+    return {
+        "settings": watch,
+        "channels": channels,
+        "ntfy_topic": topic or "",
+        "default_topic": effective_topic(None, config) or "",
+        "channel_labels": CHANNEL_LABELS,
+        "channel_status": channel_status(config),
+    }
+
+
+@app.get("/nearby/{identity}", response_class=HTMLResponse)
+def nearby_device_page(
+    request: Request,
+    identity: NearbyIdentity,
+    session: DbSession,
+    _user: UiAuthUser = None,
+) -> HTMLResponse:
+    """One nearby device and its notification setting."""
+    device = session.get(NearbyDevice, identity)
+    if device is None:
+        return HTMLResponse(content="<h1>Nearby device not found</h1>", status_code=404)
+    general = session.get(NearbyWatch, ANY_DEVICE)
+    own = session.get(NearbyWatch, identity)
+    mode = _nearby_mode(own)
+    return templates.TemplateResponse(
+        request=request,
+        name="nearby_device.html",
+        context={
+            "device": device,
+            "name": display_name(device),
+            "mode": mode,
+            "general": general,
+            # Choosing "own settings" starts from what applies to the device now.
+            **_nearby_form_context(own if mode == "own" else general),
+        },
+    )
+
+
+def _alert_warnings(config: Any) -> dict[str, str]:
+    """What in config.yaml stops an alert from working as expected."""
+    from src.routers.asus_status import ASUS_PARTS
+    from src.routers.status import RESOURCES
+
+    warnings: dict[str, str] = {}
+    if not config.port_scan.enabled:
+        warnings["new_port"] = "port_scan.enabled is off, so only scans you start by hand are checked."
+    if not config.scan.arp_enabled:
+        warnings["arp_spoofing"] = "scan.arp_enabled is off, so this cannot work."
+    if not (config.scan.wifi_enabled or config.scan.monitor_mode_enabled):
+        warnings["evil_twin"] = "Wi-Fi scanning is off (scan.wifi_enabled), so this cannot work."
+    if not (config.scan.windows_nearby_enabled or config.scan.linux_nearby_enabled):
+        message = "Nearby discovery is off. Enable scan.windows_nearby_enabled or scan.linux_nearby_enabled."
+        warnings["nearby_lingers"] = warnings["nearby_leaves"] = message
+    router_types = {router.type for router in config.routers}
+    for key, part in ROUTER_PARTS.items():
+        fritz_ready = "fritzbox" in router_types and part != RESOURCES
+        asus_ready = "asuswrt" in router_types and part in ASUS_PARTS
+        if not (fritz_ready or asus_ready):
+            if key == DNS_CHANGED:
+                warnings[key] = "Only this computer's DNS is checked until a supported router is configured."
+            else:
+                if part == RESOURCES:
+                    supported = "an ASUS router"
+                elif part in ASUS_PARTS:
+                    supported = "an ASUS or FRITZ!Box router"
+                else:
+                    supported = "a FRITZ!Box router"
+                warnings[key] = f"This alert requires {supported} under routers in config.yaml."
+    if not config.identification.dhcp_listen:
+        warnings[SECOND_DHCP] = "identification.dhcp_listen is off, so this cannot work."
+    if not config.scan.network_ping_enabled:
+        warnings["ping_degraded"] = "scan.network_ping_enabled is off, so this cannot work."
+    return warnings
+
+
+def _alert_learned(session: Session) -> dict[str, list[str]]:
+    """What the alerts with a list of trusted addresses have learned, for showing on the Alerts page."""
+    learned: dict[str, list[str]] = {ARP_SPOOFING: [], EVIL_TWIN: [], DNS_CHANGED: [], SECOND_DHCP: []}
+    for row in session.query(EventState).filter(EventState.key.in_(list(learned))).order_by(EventState.subject):
+        data = json.loads(row.data)
+        if row.key == ARP_SPOOFING and row.subject.startswith("gateway|"):
+            learned[row.key].append(f"Gateway {row.subject.partition('|')[2]}: {data['mac']}")
+        elif row.key == EVIL_TWIN and row.subject.startswith("ssid|"):
+            learned[row.key].append(f"{data['ssid']}: {', '.join(sorted(data['aps'])) or 'none'}")
+        elif row.key == DNS_CHANGED and "servers" in data:
+            learned[row.key].append(f"{data['what']}: {', '.join(data['servers'])}")
+        elif row.key == SECOND_DHCP and row.subject == "servers" and data["known"]:
+            learned[row.key].append(f"DHCP server: {', '.join(data['known'])}")
+    return learned
+
+
+@app.get("/alerts", response_class=HTMLResponse)
+def alerts_page(request: Request, session: DbSession, _user: UiAuthUser = None) -> HTMLResponse:
+    """Switch alerts on and off and configure them."""
+    enabled, channels, _ = general_setting(session)
+    settings = [resolve(session, spec.key) for spec in SPECS]
+    recent = (
+        session.query(Notification)
+        .filter(Notification.kind.startswith(KIND_PREFIX, autoescape=True))
+        .order_by(Notification.id.desc())
+        .limit(20)
+        .all()
+    )
+    config = _notification_config()
+    return templates.TemplateResponse(
+        request=request,
+        name="alerts.html",
+        context={
+            "general_enabled": enabled,
+            "default_channels": decode_channels(channels),
+            "settings": settings,
+            "groups": [(title, [s for s in settings if s.spec.group == group]) for group, title in GROUPS],
+            "active": sum(setting.enabled for setting in settings) if enabled else 0,
+            "own": {s.spec.key: decode_channels(s.own_channels) for s in settings if s.own_channels},
+            "learned": _alert_learned(session),
+            "warnings": _alert_warnings(config),
+            "recent": [{"item": item, "text": _with_local_times(item.message)} for item in recent],
+            "channel_labels": CHANNEL_LABELS,
+            "channel_status": channel_status(config),
+            "default_topic": effective_topic(None, config) or "",
+        },
+    )
+
+
+def _with_local_times(text: str) -> Markup:
+    """Message text with its time markers as <time> elements; everything else is escaped."""
+    parts = Markup("")
+    for index, part in enumerate(re.split(r"\{t:([^}]+)\}", text)):
+        if index % 2:
+            try:
+                parts += _local_time(datetime.fromisoformat(part))
+                continue
+            except ValueError:
+                pass
+        parts += part
+    return parts
+
+
+@app.get("/internet", response_class=HTMLResponse)
+def internet_page(request: Request, session: DbSession, _user: UiAuthUser = None) -> HTMLResponse:
+    """Line, traffic and traffic prioritization history."""
+    config = _runtime_config
+    router_types: dict[str, str] = {}
+    for router in config.routers if config else ():
+        label = router.label if router.label not in router_types else f"{router.label} at {router.url}"
+        router_types[label[:128]] = router.type
+    return templates.TemplateResponse(
+        request=request,
+        name="internet.html",
+        context={
+            "routers": history.routers(session),
+            "configured": bool(router_types),
+            "router_types": router_types,
+            "vpn": device_settings.vpn_status(session),
+            "enabled": bool(config and config.router_history.enabled),
+        },
+    )
+
+
+@app.get("/statistics", response_class=HTMLResponse)
+def statistics_page(request: Request, _user: UiAuthUser = None) -> HTMLResponse:
+    """Charts across all devices: presence, connection quality, Wi-Fi roaming, traffic and the scanner."""
+    return templates.TemplateResponse(request=request, name="statistics.html", context={})
 
 
 @app.get("/radio", response_class=HTMLResponse)
@@ -1977,96 +2685,7 @@ def import_radio_log(
 
 
 # Register all v1 routes with the app
+v1.include_router(device_settings.router)
+v1.include_router(history_routes.router)
+v1.include_router(filter_routes.router)
 app.include_router(v1)
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-def _serialize_device(device: Device) -> dict[str, Any]:
-    """Serialize a Device to a dict."""
-    return {
-        "id": device.id,
-        "mac_address": device.mac_address,
-        "mac_address_type": "locally_administered"
-        if is_randomized_mac(device.mac_address)
-        else "globally_administered",
-        "wifi_metadata": load_metadata(device.wifi_metadata),
-        "device_type": device.device_type,
-        "vendor": device.vendor,
-        "device_name": device.device_name,
-        "ssid": device.ssid,
-        "hostname": device.hostname,
-        "ip_address": device.ip_address,
-        "ping_rtt_ms": device.ping_rtt_ms,
-        "ping_rtt_upper_bound": device.ping_rtt_upper_bound,
-        "ping_checked_at": device.ping_checked_at.isoformat() if device.ping_checked_at else None,
-        "ping_attempts": device.ping_attempts,
-        "ping_replies": device.ping_replies,
-        "ping_loss_percent": device.ping_loss_percent,
-        "ping_statistics_started_at": (
-            device.ping_statistics_started_at.isoformat() if device.ping_statistics_started_at else None
-        ),
-        "open_ports": [{"port": p.port, "service": p.service} for p in decode_open_ports(device.open_ports)],
-        "ports_scanned": device.open_ports is not None,
-        "port_scan_pending": device.port_scan_requested_at is not None,
-        "quick_port_scan_at": device.quick_port_scan_at.isoformat() if device.quick_port_scan_at else None,
-        "full_port_scan_at": device.full_port_scan_at.isoformat() if device.full_port_scan_at else None,
-        "category": device.category,
-        "is_whitelisted": device.is_whitelisted,
-        "trust_status": get_trust_status(device.trust_status).key,
-        "reconnect_count": device.reconnect_count,
-        "label": device.label,
-        "notes": device.notes,
-        "photo_path": device.photo_path,
-        "created_at": device.created_at.isoformat() if device.created_at else None,
-        "updated_at": device.updated_at.isoformat() if device.updated_at else None,
-    }
-
-
-def _serialize_window(window: VisibilityWindow) -> dict[str, Any]:
-    """Serialize a VisibilityWindow to a dict."""
-    return {
-        "id": window.id,
-        "mac_address": window.mac_address,
-        "first_seen": window.first_seen.isoformat() if window.first_seen else None,
-        "last_seen": window.last_seen.isoformat() if window.last_seen else None,
-        "signal_strength_dbm": window.signal_strength_dbm,
-        "min_signal_dbm": window.min_signal_dbm,
-        "max_signal_dbm": window.max_signal_dbm,
-        "scan_count": window.scan_count,
-        "ping_attempts": window.ping_attempts,
-        "ping_replies": window.ping_replies,
-        "ping_loss_percent": window.ping_loss_percent,
-        "ping_statistics_started_at": (
-            window.ping_statistics_started_at.isoformat() if window.ping_statistics_started_at else None
-        ),
-    }
-
-
-def _build_timeline_api_entries(windows: list[VisibilityWindow], gap_threshold_seconds: int) -> list[dict[str, Any]]:
-    """Build window and gap entries for the timeline API response.
-
-    Args:
-        windows: Ordered list of visibility windows.
-        gap_threshold_seconds: Minimum gap duration to report as a gap entry.
-
-    Returns:
-        List of dicts with ``type`` of ``"window"`` or ``"gap"``.
-    """
-    entries: list[dict[str, Any]] = []
-    for i, w in enumerate(windows):
-        entries.append({"type": "window", **_serialize_window(w)})
-        if i + 1 < len(windows):
-            next_w = windows[i + 1]
-            gap_seconds = (next_w.first_seen - w.last_seen).total_seconds()
-            if gap_seconds >= gap_threshold_seconds:
-                entries.append(
-                    {
-                        "type": "gap",
-                        "gap_start": w.last_seen.isoformat() if w.last_seen else None,
-                        "gap_end": next_w.first_seen.isoformat() if next_w.first_seen else None,
-                        "gap_seconds": int(gap_seconds),
-                    }
-                )
-    return entries

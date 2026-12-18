@@ -20,7 +20,8 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from src.oui_lookup import is_randomized_mac, lookup_vendor, normalize_mac
-from src.platform_utils import console_encoding
+from src.platform_utils import console_encoding, is_wsl
+from src.scan_health import report_failure
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +39,13 @@ class BluetoothDevice:
     is_randomized: bool = False
     scan_time: datetime = field(default_factory=lambda: datetime.now(UTC))
     signal_dbm: float | None = None
+    ble_metadata: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Post-initialization: look up vendor and check for randomization."""
+        if self.ble_metadata and self.ble_metadata.get("address_type") == "random":
+            self.is_randomized = True
+            return
         if self.vendor is None and self.mac_address:
             self.vendor = lookup_vendor(self.mac_address)
         if self.mac_address:
@@ -129,7 +134,7 @@ def scan_bluetooth_devices() -> list[BluetoothDevice]:
         return _scan_windows_bluetooth_devices()
 
     if system_name == "linux":
-        if _is_wsl():
+        if is_wsl():
             logger.info("Skipping classic Bluetooth scan: direct Bluetooth access is not typically available under WSL")
             return []
         logger.info("Skipping classic Bluetooth scan on Linux; use ble_enabled for BLE discovery")
@@ -163,6 +168,8 @@ def _scan_windows_bluetooth_devices() -> list[BluetoothDevice]:
     if result.returncode != 0:
         stderr = result.stderr.strip() if result.stderr else ""
         logger.warning("Bluetooth scan had warnings: %s", stderr)
+        if not result.stdout.strip():
+            report_failure(f"PowerShell failed (exit code {result.returncode}): {stderr}")
 
     return _parse_bt_output(result.stdout)
 
@@ -188,7 +195,7 @@ def scan_ble_devices(
     if system_name == "linux" and scanning_mode == "passive":
         logger.debug("BlueZ needs advertisement filters for passive scanning; using active mode.")
         scanning_mode = "active"
-    if _is_wsl():
+    if is_wsl():
         logger.info("Skipping BLE scan: direct Bluetooth access is not typically available under WSL")
         return []
 
@@ -197,9 +204,11 @@ def scan_ble_devices(
         discovered_devices = _run_ble_discovery(timeout_seconds, scanning_mode=scanning_mode)
     except ImportError:
         logger.info("Skipping BLE scan: bleak is not installed")
+        report_failure("bleak is not installed")
         return []
     except Exception as exc:
         logger.warning("Skipping BLE scan: %s", exc)
+        report_failure(f"BLE scan failed: {exc}")
         return []
 
     devices = _parse_ble_discovery_results(discovered_devices)
@@ -278,8 +287,11 @@ def _process_ble_item(
     signal_dbm = (
         float(rssi) if isinstance(rssi, (int, float)) and not isinstance(rssi, bool) and -127 <= rssi <= 20 else None
     )
+    from src.ble_metadata import advertisement_metadata
+
     return BluetoothDevice(
         mac_address=normalized_mac,
+        ble_metadata=advertisement_metadata(ble_device, advertisement),
         device_name=device_name,
         is_connected=False,
         is_paired=False,
@@ -288,7 +300,7 @@ def _process_ble_item(
     )
 
 
-def _extract_ble_dict_items(discovered_devices: dict) -> list[tuple[object, object | None]]:
+def _extract_ble_dict_items(discovered_devices: dict[str, Any]) -> list[tuple[object, object | None]]:
     """Extract (device, advertisement) pairs from a dict discovery result."""
     parsed_items: list[tuple[object, object | None]] = []
     for value in discovered_devices.values():
@@ -338,6 +350,7 @@ def _parse_bt_output(output: str) -> list[BluetoothDevice]:
     except json.JSONDecodeError:
         logger.warning("Failed to parse Bluetooth scan output as JSON.")
         logger.debug("Raw output: %s", output[:500])
+        report_failure("the Bluetooth scan returned unreadable output")
         return []
 
     # Ensure we have a list
@@ -420,12 +433,6 @@ def _is_bluetooth_adapter(name: str) -> bool:
         r"(?i)microsoft.*bluetooth.*enumerator",
     ]
     return any(re.search(pattern, name) for pattern in adapter_patterns)
-
-
-def _is_wsl() -> bool:
-    """Return True when running under Windows Subsystem for Linux."""
-    if platform.system().lower() != "linux":
-        return False
     if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
         return True
     for version_path in ("/proc/sys/kernel/osrelease", "/proc/version"):

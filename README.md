@@ -39,6 +39,11 @@ Net Sentry continuously or on-demand scans your wireless and wired environment f
 | **OUI vendor lookup** | Maps MAC OUI prefix to manufacturer name |
 | **Device identification** | Names, OS and model for devices with private (randomized) MACs: router client lists (FRITZ!Box, ASUS/ZenWiFi), DHCP requests, router DNS, mDNS, LLMNR, NetBIOS, WS-Discovery, open ports and ping TTL; see [device identification](docs/device-identification.md) |
 | **Synthetic development data** | Hardware-free UI demo and collector replay; see [synthetic examples](examples/synthetic/README.md) |
+| **Device table filters** | Search and filter the table (status, type, category, last seen, ports, address, notifications); save filters by name and pick one to open the table with |
+| **Bluetooth look-alikes** | Records with the same name and vendor, chains of rotating addresses with their signal, and merging them into one device; advertised services and message types kept |
+| **Statistics** | Devices around over time, weekly heatmaps, signal vs ping and loss, worst connections, Wi-Fi roaming, busiest devices and scanner health |
+| **Bulk actions** | Select devices in the table to hide them until they appear again, delete them with their history, or scan ports or Bluetooth info together |
+| **Ping history** | Ping time and packet loss over time on each device's page |
 | **Visibility windows** | Only start/end of each presence window is stored (efficient, not every ping) |
 | **REST API** | Versioned FastAPI at `/api/v1/` with JSON endpoints |
 | **Web dashboard** | HTMX-powered live table at `http://localhost:8000/` |
@@ -83,6 +88,21 @@ cp config.yaml.example config.yaml
 ```
 
 Or install the exact versions CI uses with [uv](https://docs.astral.sh/uv/): `uv sync --extra dev`.
+
+### Optional extras
+
+The base install runs the scanner and the web UI with SQLite. Extras add what only some setups need:
+
+| Extra | Adds | Needed for |
+|---|---|---|
+| `dev` | pytest and plugins, ruff, mypy, bandit, pip-audit, pre-commit, Playwright, testcontainers, Scapy | Tests, linters and pre-commit hooks. Browser tests also need `playwright install chromium`; PostgreSQL tests need Docker |
+| `monitor` | Scapy | [Monitor mode](#monitor-mode) |
+| `postgres` | pg8000 driver | A PostgreSQL database (`DATABASE_URL=postgresql+pg8000://…`); see [With PostgreSQL](#with-postgresql) |
+| `observability` | OTLP gRPC exporter | `tracing.exporter: otlp`. Without it, spans go to the console instead, with a warning |
+| `tracing` | Nothing any more | Kept so existing installs keep working: the OpenTelemetry SDK and FastAPI instrumentation are base dependencies now |
+
+Install one or more with `pip install -e ".[dev,postgres]"`, or with uv: `uv sync --extra dev --extra postgres`.
+Plain `uv sync` removes extras that are not named, so name every extra you use, or use `uv sync --all-extras`.
 
 ### Run a single scan
 
@@ -145,8 +165,9 @@ scan:
   continuous: false          # override with --continuous / --once
   interval_seconds: 60
   wifi_enabled: true
-  bluetooth_enabled: true
+  bluetooth_enabled: false
   ble_enabled: true
+  ble_inspection_allowed_by_default: false  # true: no confirmation before reading a device over Bluetooth
   arp_enabled: true
   snmp_enabled: false
   monitor_mode_enabled: false
@@ -352,6 +373,9 @@ docker compose --profile postgres up
 # Then set DATABASE_URL=postgresql+pg8000://net-sentry:<POSTGRES_PASSWORD>@localhost:5432/net-sentry
 ```
 
+Running Net Sentry outside Docker against PostgreSQL needs the `postgres` extra for the pg8000 driver:
+`pip install -e ".[postgres]"` or `uv sync --extra postgres`. The Docker image already includes it.
+
 ---
 
 ## Database Migrations
@@ -376,7 +400,7 @@ Alembic migrations. Run `alembic upgrade head` yourself after upgrading. See
 
 ### Pre-commit hooks
 
-Pre-commit hooks run ruff (lint and format), mypy, and bandit before each commit.
+Pre-commit hooks run ruff (lint and format), mypy, bandit, actionlint (workflows), shellcheck (shell scripts), hadolint (Dockerfile), yamllint, codespell and djlint (templates, lint only) before each commit. CI runs the same checks, plus `npm run check` for the browser JavaScript.
 
 ```bash
 # Install hooks (once per clone)
@@ -387,6 +411,9 @@ pre-commit run --all-files
 
 # Update hook versions
 pre-commit autoupdate
+
+# Optional pre-push hook: JavaScript type-check and lint, then the quick tests
+cp scripts/pre-push.sh .git/hooks/pre-push && chmod +x .git/hooks/pre-push
 ```
 
 ### Dependencies
@@ -436,9 +463,14 @@ pytest -m "not integration and not e2e" --timeout=60
 ruff check .
 mypy src/
 
+# JavaScript in src/static/js: type-check and lint (needs Node.js; run `npm ci` once first)
+npm run check
+
 # Coverage report
 pytest --cov=src --cov-report=term-missing
 ```
+
+The browser scripts stay plain JavaScript with no build step. Types are written as JSDoc comments and checked by `tsc --checkJs` (`tsconfig.json`). The types of the objects the scripts share through `window` are in `src/static/js/globals.d.ts`.
 
 ---
 
@@ -530,6 +562,8 @@ For a full architecture description see [docs/architecture.md](docs/architecture
 
 The dashboard shows cached open TCP ports and offers **Scan ports** for each device with a usable IPv4 address, plus **Scan ports on all devices**. Device detail pages show the same results and scan control. Manual scans run in the background using `port_scan.ports`, `timeout_seconds`, and worker settings, even when automatic scanning is disabled. One manual job runs at a time; the UI reports progress and refreshes results when finished. Bluetooth-only devices and other devices without a usable IP address cannot be port scanned. “None found” means no configured TCP ports accepted a connection; service labels are inferred from port numbers.
 
+Before a scan replaces ports that are already on record, the dialog asks whether to **merge** (keep the known ports and add the new ones) or **replace** them (`mode=merge|replace` in the API); a full scan carries its warning in the same dialog. **Scan UDP ports** probes the `port_scan.udp_ports` shortlist with a request each, **Full UDP scan** all 65,535 UDP ports; results are kept apart from the TCP ports. A UDP port that answers is open, one that stays silent is shown as open or filtered. **Identify services** connects to each open TCP port (and asks the UDP ports that answered), reads the banner or sends the smallest request that suits it (`GET /`, a TLS handshake, an SMB2 negotiate) and shows service, product, version, page title and TLS certificate; it never logs in. Keyboard: Up/Down highlight a device, Space or x tick it, Enter opens it, s sets its status, Esc clears, / searches, r refreshes, g then n, i, s, a, r or d opens a page, and u goes up a level.
+
 BLE sightings retain received signal strength (RSSI in dBm) from advertisements. The dashboard Signal column shows the latest available reading, and visibility windows retain minimum and maximum readings. The Windows classic Bluetooth device-list scan does not supply RSSI; those devices show no signal unless also observed through BLE. RSSI varies with obstacles, orientation, and transmit power and is not a calibrated distance measurement.
 
 Network devices show their latest ICMP ping round-trip time in the dashboard Signal column, with the measurement time in a tooltip and on device details. Each scan cycle sends one echo request per distinct discovered IPv4 address, with up to eight hosts measured concurrently and a one-second reply timeout. Set `scan.network_ping_enabled: false` to disable these probes. Only the latest result is retained; ping values are separate from radio RSSI and visibility history. “No ping reply” can mean a sleeping device, an unreachable address, or ICMP filtering, and does not establish that the device is offline. Ping measures network responsiveness, not physical distance or connection bandwidth.
@@ -552,15 +586,108 @@ Wi-Fi details retain bounded header evidence: observed frame types, BSSIDs, requ
 
 All main-table headings toggle ascending/descending sorting over the complete device list. Text sorts ignore case, times sort by the underlying timestamp, scan counts use answered pings or sightings, and open ports sort by their count. Missing measurements stay last. The Signal sort groups ping times and dBm readings by unit, and Port scan sorts by availability/pending status. Pagination and both refresh modes retain the selected column and direction.
 
+Above the device table, **Last refreshed** shows the local date and time the listed rows were loaded from the server (not the last scan), and **Next refresh** estimates the next automatic update. The estimate moves back while the table is in use, and waits for an open status menu to close. A failed refresh, or returning to the rows as they were left with Back, keeps the earlier time.
+
+The **IP address** column shows a device's current IPv4 addresses and its most useful current IPv6 address (routable before link-local, stable before temporary), with `+N more` for the rest. Every address seen is stored per device (the 32 most recent are kept) and listed on the device page. Pings and port scans use one address, IPv4 where there is one. The column sorts numerically by the first address shown: IPv4, then IPv6, then none.
+
+A host that answers a ping sweep or SNMP without an ARP entry gets a MAC made up from its IP. When ARP, mDNS or SSDP later shows the real MAC for that IP, the made-up record is folded into the real device: hidden from the table, with its history kept and linked from the device page. This is skipped if the record was last seen over a day earlier, the host names differ, two MACs claim the IP, or one MAC answers for more than eight addresses (proxy ARP). Records that are seen by themselves again reappear. Devices with several real MACs (Wi-Fi and Ethernet, changing private addresses) are only suggested as similar, never folded automatically.
+
+The table's **Type** column shows an icon, and **ST** is the status; hover either for the full text.
+
+In the device table, signal and ping loss have one decimal below 20 and none from 20 up (`-85 dBm`, `60 ms`, `15.3 ms`); halves round away from zero. Loss reads `0%` or `100%` only if exactly none or all replies were missing, otherwise `<0.1%` or `>99%` at the edges. Hovering shows the more precise value, and sorting uses it.
+
 Web request errors include the local date/time, the operation, HTTP method and API path, and HTTP status when available. Query strings and submitted form data are omitted. Progress-poll failures keep their initial failure time until recovery; refresh errors clear after a successful retry. Notes/photo failures remain visible long enough to copy for troubleshooting.
+
+### Alerts
+
+Open a device to review [presence evidence, Bluetooth privacy and battery tracking](docs/device-identification.md#battery-history).
+
+**Preview frequency** on an alert uses the last 24 hours, 7 days or 30 days.
+Scanner failures, possible evil twins, internet outages, DSL sync and quality,
+router changes and resource alerts run against retained observations with your
+unsaved options and fresh alert memory. The preview sends nothing and keeps no
+settings. It uses at most the latest 2,500 observations, and divides the count
+by the requested days, including gaps. Wi-Fi history uses current security
+and trust labels once per visibility window. Other alert types show recorded
+frequency only because their historical inputs are incomplete.
+
+The **Alerts** page (button above the device table) has a switch for each event, a switch that pauses all, default channels, and per alert its options, channels, priority, repeat limit and a test button. All alerts start switched off.
+
+| Alert | Fires when | Needs |
+|---|---|---|
+| New open port | a scan finds a port that was not open before; risky ports get high priority | `port_scan.enabled` for automatic rescans, otherwise manual scans |
+| Unknown device joins the LAN | an unrecognised MAC is new in ARP, IPv6 neighbour, mDNS or SSDP results, or returns | LAN scanners |
+| Possible ARP spoofing | the gateway MAC changes, or two MACs claim one IP at once or alternately | `scan.arp_enabled` |
+| Possible evil twin | your SSID comes from an unknown BSSID, or with weaker encryption | Wi-Fi scanning |
+| Suspicious device visible | a device with the chosen status becomes visible | a status set in the table |
+| Unknown nearby device lingers | a recently discovered nearby device stays or keeps returning | Windows nearby discovery |
+| Nearby device leaves | discovery misses a device for the chosen time | Windows nearby discovery |
+| Scanner keeps failing | an enabled scanner fails several times in a row or goes silent | – |
+| Ping loss or latency jumps | the router or a watched device gets much worse than its usual | `scan.network_ping_enabled` |
+| Internet down and back | the router has no internet connection or does not answer; "back" gives the duration | FRITZ!Box |
+| DSL resync or lower rate | the line syncs again, or slower than usual | FRITZ!Box with DSL |
+| DSL line quality | CRC errors rise or the noise margin falls | FRITZ!Box with DSL |
+| New opening to the internet | a new port forwarding (also via UPnP or PCP; IPv4 only) or remote access switched on | FRITZ!Box |
+| DNS server changed | DNS of the router, of what it hands out, or of this computer changes | FRITZ!Box or just this computer |
+| Second DHCP server | a client chooses a DHCP server that is not the known one | `identification.dhcp_listen` |
+| Public IP changed | the router gets another public IPv4 address | FRITZ!Box |
+| Router restarted or updated | uptime drops or the firmware changes | FRITZ!Box |
+| Mesh repeater offline | a mesh slave has no connected link | FRITZ!Box mesh |
+| Device joins the guest network | a guest host becomes active | FRITZ!Box |
+| Server, NAS or printer offline | a device of that status or category is missed | LAN scanners |
+| Daily digest | low-priority alerts arrive as one message a day | – |
+
+Alerts are evaluated by the collector after each scan and delivered by the web server, so both must run. While **New open port** is on and automatic port scanning is enabled, devices are scanned again every 24 hours (configurable); such a rescan keeps ports it does not probe and changes nothing if no port answers. The FRITZ!Box is asked once per scan, and only what the enabled alerts need (see docs/routers.md for access). After a refused login it is left alone for 30 minutes. A failed alert push is retried for 10 minutes. These alerts are hints: ARP spoofing can look like a replaced router, and an evil twin that copies BSSID and encryption exactly is not detectable this way.
+
+### Internet history
+
+With a FRITZ!Box under `routers`, the **Internet** page (and each device's page) shows history with graphs:
+
+- **Line:** sync and attainable rates, noise margin, attenuation, errors, measured throughput, outages, reconnects and resyncs.
+- **Wi-Fi per device:** signal, band and link rate; the current values are also in the Signal column of the device table, for 15 minutes after a reading. That column still sorts by ping or scanned signal.
+- **Wi-Fi details:** a client's Wi-Fi generation and standards (a/b/g/n/ac/ax/be), channel width, spatial streams, encryption (WPA2/WPA3) and MLO, 11k and 11v support; for the FRITZ!Box, its repeaters and networks found by the Wi-Fi scan also the channel, utilization, noise floor and client count per band over time. The statistics page shows how busy each band is and what the networks nearby use. STBC, LDPC, PMF and MU-MIMO of a client are not in the FRITZ!Box's mesh data.
+- **Traffic per device:** hourly download and upload, with a cross-check of the router's own total.
+- **Traffic prioritization:** the upload in four priority classes, and which devices were prioritized when.
+
+Every chart has a tooltip (pointer or arrow keys) and a table. Collection, retention and limits: see [docs/routers.md](docs/routers.md#what-is-polled-for-the-history-fritzbox). The synthetic demo has a month of made-up history.
+
+### Linux nearby discovery
+
+On Linux, Nearby devices can show Wi-Fi Direct peers reported by NetworkManager.
+The feature defaults to off. To opt in, set `scan.linux_nearby_interface` to the
+`wifi-p2p` interface listed by NetworkManager and set `scan.linux_nearby_enabled`
+to `true`. Restart the collector to apply changes. Each cycle requests eight
+seconds of peer discovery. This can transmit discovery requests and contend
+with a Wi-Fi connection. It does not pair or join a group. Only peers with
+a fresh NetworkManager sighting are stored. No monitor mode is required.
+Windows Connect Now remains Windows-specific.
+
+### Reviewing selected Bluetooth records
+
+Select two or more Bluetooth rows and choose **Review Bluetooth merge**.
+The first selected Bluetooth record is the initial target. **Keep this instead**
+changes the target. Compare up to 100 Bluetooth records, including records with
+different names and vendors. Other device types are skipped. Select the records
+to fold into the target and confirm after reviewing their sightings. Overlapping
+sightings block a merge. The review alone changes no records.
+
+**Address timeline** shows the latest 400 sighting windows in the comparison.
+Each chain has a separate overview lane. Select a bar for the exact local times,
+signal range, gap and differences between address records. Use **Next property
+change** to skip repeated details or **Compare with** to pick a reference.
+Advertisement fields accumulate per address, so differences cannot establish
+the exact time a service appeared or disappeared. Reviewing the timeline
+does not merge anything.
 
 ### Windows nearby discovery
 
-Enable `scan.windows_nearby_enabled: true` on Windows to run a bounded 12-second WCN, Wi-Fi Direct and classic Bluetooth device watcher alongside each scan cycle. The **Nearby devices** link opens `/nearby`, with advertised names, manufacturers, models, reported addresses and first/last sightings, paginated at 50 rows. Windows must report an endpoint as present; cached paired devices alone are not sightings. Scan health also records successful empty scans and protocol failures.
+Enable `scan.windows_nearby_enabled: true` on Windows to watch WCN and Wi-Fi Direct endpoints. Set `scan.bluetooth_enabled: true` to also watch Classic Bluetooth and enable the periodic Classic Bluetooth device-list scan. Classic Bluetooth is off by default. BLE is controlled separately by `scan.ble_enabled`. In continuous mode, the watchers stay open between collection cycles and save sightings and diagnostics about every 12 seconds. A one-off scan listens for 12 seconds. The **Nearby devices** page shows advertised names, manufacturers, models, addresses and first/last sightings when Windows confirms an endpoint is present. Empty reports include Windows event counts to help distinguish silence from events with no confirmed presence.
 
 Discovery does not pair, provision, connect, or change adapter mode. The OS may transmit discovery queries. Phones need to expose discoverable information, so detection and names are not guaranteed. BLE and monitor-mode Wi-Fi observations remain in the main table. OS endpoints are stored separately in `nearby_devices` with hashed Windows endpoint identities; missing MACs are not invented, and observations are not proof of LAN access. Names are device-supplied. Separate protocols or changed IDs can refer to the same physical device. Historical sightings remain after a device leaves.
 
-This uses built-in Windows PowerShell, .NET and Windows Runtime metadata; there is no additional Python dependency. The PowerShell script-policy override applies only to the child process. Scanner processes have a 35-second hard timeout. See [Microsoft's protocol enumeration documentation](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/enumerate-devices-over-a-network) and [presence property documentation](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/device-information-properties).
+To be notified when any nearby device becomes visible, open **Notifications** on the Nearby devices page. Choose whether first sightings, returns or both count, how long discovery must have missed a returning device, an optional rate limit, and the channels: pop-up, ntfy with its own or the default topic, webhook or MQTT. Click a device in the table to let it follow that setting, give it settings of its own (these work even with the general setting off), or never be notified about it. Devices found in the same scan share one notification per setting. A device that changes its advertised ID loses its own setting. Failed discovery rounds and time with the collector stopped do not count as missed. Delivery needs the web server running.
+
+This uses built-in Windows PowerShell, .NET and Windows Runtime metadata. The PowerShell script-policy override applies only to the child process. A one-off scan times out after 35 seconds. The continuous helper restarts after 45 seconds without a report. See [Microsoft's protocol enumeration documentation](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/enumerate-devices-over-a-network) and [presence property documentation](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/device-information-properties).
 
 ### Production deployment
 

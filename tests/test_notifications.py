@@ -79,7 +79,7 @@ class Clock:
         return [(n.kind, n.mac_address) for n in evaluate_notifications(self.session, _m(minute))]
 
 
-@pytest.fixture()
+@pytest.fixture
 def clock(db_session: Session) -> Clock:
     db_session.add_all(
         [
@@ -188,7 +188,7 @@ def test_disabled_kinds_are_not_sent(db_session, clock):
 # ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
-@pytest.fixture()
+@pytest.fixture
 def engine():
     eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(eng)
@@ -200,7 +200,7 @@ def engine():
         eng.dispose()
 
 
-@pytest.fixture()
+@pytest.fixture
 def client(engine):
     def _override() -> Generator[Session]:
         with get_session(engine) as session:
@@ -363,3 +363,15 @@ def test_every_page_uses_shared_theme_icon(client):
         assert "Toggle theme" not in html, path
         assert "/static/js/local-time.js" in html, path
     assert client.get("/static/js/theme.js").status_code == 200
+
+
+def test_presence_policy_holds_departure_and_ignores_weak_updates(db_session, clock):
+    device = db_session.query(Device).filter_by(mac_address=MAC).one()
+    device.preferences = {"profile": "phone", "minimum": 75}
+    device.observations = {"signals": {"Ping reply": _m(0).timestamp()}}
+    _watch(db_session, leave_after_minutes=1)
+    for minute in range(1, 5):
+        clock.heartbeat(minute)
+        clock.seen(MAC, minute)
+        device.observations = {"signals": {"Ping reply": _m(0).timestamp(), "IPv4 neighbour": _m(minute).timestamp()}}
+        assert clock.evaluate(minute) == ([(LEFT, MAC)] if minute == 4 else [])

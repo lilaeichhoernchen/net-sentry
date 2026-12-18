@@ -26,6 +26,7 @@ from src.models import (
     Base,
     CollectorRun,
     Device,
+    DeviceAddress,
     NearbyDevice,
     NearbyScan,
     RadioCapture,
@@ -128,6 +129,56 @@ def _stamp(value: datetime) -> str:
     return value.isoformat()
 
 
+_DEMO_SERVICES: dict[str, dict[str, object]] = {
+    "22": {"service": "ssh", "product": "OpenSSH_9.2p1 Debian-2", "banner": "SSH-2.0-OpenSSH_9.2p1 Debian-2"},
+    "80": {"service": "http", "product": "nginx/1.22.1", "banner": "HTTP/1.1 200 OK · “Demo control panel”"},
+    "443": {
+        "service": "https",
+        "product": "nginx/1.22.1",
+        "banner": "HTTP/1.1 200 OK · “Demo control panel”",
+        "tls": {
+            "version": "TLSv1.3",
+            "subject": "demo.example",
+            "self_signed": True,
+            "expires": "2031-01-15T12:00:00+00:00",
+        },
+    },
+}
+
+
+_DEMO_UDP_SERVICES: dict[str, dict[str, object]] = {
+    "53": {"service": "dns", "banner": "answers queries, offers recursion"},
+    "123": {"service": "ntp", "product": "NTPv4, stratum 2"},
+    "161": {
+        "service": "snmp",
+        "product": "Demo switch 24 ports, firmware 1.2",
+        "banner": "SNMP answers to the community “public”",
+    },
+    "1900": {"service": "ssdp", "product": "Linux UPnP/1.0 DemoUPnP/2.0", "banner": "upnp:rootdevice"},
+    "5353": {"service": "mdns", "banner": "offers _airplay, _raop, _http"},
+}
+
+
+def _demo_udp_services(ports: str) -> dict[str, dict[str, Any]]:
+    """What answered on the UDP ports of a demo device, made up; silent ports (a trailing ?) answer nothing."""
+    found = {}
+    for token in filter(None, ports.split(",")):
+        number = token.split("/")[0]
+        found["udp/" + number] = {"port": int(number)} | (
+            {"by_port": token.split("/")[-1].rstrip("?")} if token.endswith("?") else _DEMO_UDP_SERVICES.get(number, {})
+        )
+    return found
+
+
+def _demo_services(ports: str) -> dict[str, dict[str, Any]]:
+    """What answered on the open ports of a demo device, made up."""
+    found = {}
+    for token in filter(None, ports.split(",")):
+        number = token.split("/")[0]
+        found[number] = {"port": int(number)} | (_DEMO_SERVICES.get(number) or {"by_port": token.split("/")[-1]})
+    return found
+
+
 def generate_dataset(seed: int = 42, count: int = 96, anchor: datetime = FIXED_ANCHOR) -> dict[str, Any]:
     """Generate reproducible data entirely from constants and a private PRNG."""
     if not 7 <= count <= 512:
@@ -169,6 +220,7 @@ def generate_dataset(seed: int = 42, count: int = 96, anchor: datetime = FIXED_A
         attempts = 0 if i % 6 == 0 or kind != "network" else rng.randrange(25, 3000)
         replies = attempts - rng.randrange(attempts + 1) if attempts else 0
         ports = (None, "", "80/http,443/https", "22/ssh", "8443/https-alt", "5001/5001,8006/8006")[i % 6]
+        udp_ports = (None, "", "5353/mdns,1900/ssdp", "53/dns,123/ntp,161/snmp,5353/mdns?")[i % 4]
         metadata = {
             "roles": ["client"],
             "frame_types": ["probe_request"],
@@ -195,6 +247,17 @@ def generate_dataset(seed: int = 42, count: int = 96, anchor: datetime = FIXED_A
                 "quick_port_scan_at": _stamp(anchor - timedelta(minutes=2 + i * 37 % 2900))
                 if ip and ports is not None
                 else None,
+                "service_info": (_demo_services(ports or "") | _demo_udp_services(udp_ports or ""))
+                if ip and (ports or udp_ports)
+                else None,
+                "services_probed_at": _stamp(anchor - timedelta(minutes=45 + i * 7 % 600))
+                if ip and (ports or udp_ports)
+                else None,
+                "open_udp_ports": udp_ports if ip else None,
+                "quick_udp_scan_at": _stamp(anchor - timedelta(minutes=30 + i * 11 % 900))
+                if ip and i % 4 in (2, 3)
+                else None,
+                "full_udp_scan_at": None,
                 "full_port_scan_at": _stamp(anchor - timedelta(minutes=1 if i % 8 == 1 else 1440 * (1 + i % 9)))
                 if ip and ports is not None and i % 4 == 1
                 else None,
@@ -573,25 +636,65 @@ def create_demo_database(dataset: dict[str, Any], path: Path, replay: bool = Fal
                         )
                     )
             session.commit()
+            from src.demo_history import extend_history
+
+            _seed_demo_addresses(session, dataset)
+            extend_history(session, dataset, datetime.fromisoformat(dataset["anchor"]))
+            session.commit()
     return engine
+
+
+def _seed_demo_addresses(session: Session, dataset: dict[str, Any]) -> None:
+    """Give half of the devices that have IPv4 some IPv6 addresses (2001:db8::/32 is for documentation)."""
+    from src.device_addresses import record_addresses
+
+    if session.query(DeviceAddress.id).filter(DeviceAddress.address.contains(":")).first() is not None:
+        return
+    found: list[tuple[str, str | None, str]] = []
+    for index, row in enumerate(dataset.get("devices", [])):
+        if not row["ip_address"]:
+            continue
+        mac = row["mac_address"]
+        found.append((mac, row["ip_address"], "arp"))
+        if index % 4 < 2:
+            found.append((mac, f"fe80::{index + 1:x}", "ndp"))
+            if index % 3:
+                found.append((mac, f"2001:db8::{index + 1:x}", "ndp"))
+    record_addresses(session, found, datetime.now(UTC))
 
 
 # Changes that only touch the throwaway demo database stay enabled so the UI can be tried out.
 _ALLOWED_DEMO_CHANGES = (
     ("PATCH", re.compile(r"/api/v1/devices/[^/]+/status")),
+    ("POST", re.compile(r"/api/v1/filters")),
+    ("POST", re.compile(r"/api/v1/devices/bulk")),  # scans are refused inside
+    ("POST", re.compile(r"/api/v1/devices/[^/]+/merge")),
+    ("PATCH", re.compile(r"/api/v1/filters/\d+")),
+    ("DELETE", re.compile(r"/api/v1/filters/\d+")),
     ("PUT", re.compile(r"/api/v1/devices/[^/]+/watch")),
     ("DELETE", re.compile(r"/api/v1/devices/[^/]+/watch")),
     ("POST", re.compile(r"/api/v1/notifications/read")),
     ("POST", re.compile(r"/api/v1/devices/[^/]+/watch/test")),
+    ("PUT", re.compile(r"/api/v1/nearby/notifications")),
+    ("DELETE", re.compile(r"/api/v1/nearby/notifications")),
+    ("POST", re.compile(r"/api/v1/nearby/notifications/test")),
+    ("PUT", re.compile(r"/api/v1/alerts/(settings|events/[a-z_]+)")),
+    ("POST", re.compile(r"/api/v1/alerts/events/[a-z_]+/test")),
+    ("DELETE", re.compile(r"/api/v1/alerts/events/[a-z_]+/memory")),
+    ("PUT", re.compile(r"/api/v1/nearby/devices/[0-9a-f]{64}/notifications")),
+    ("POST", re.compile(r"/api/v1/nearby/devices/[0-9a-f]{64}/notifications/test")),
 )
 # Devices whose presence the live simulation toggles: (device index, minutes present, minutes away, offset).
 # Index 2 is "Demo Unknown 003" and index 5 is "Demo Tv 006" (names shown in the UI; keep the README in step).
 SIMULATED_DEVICES = ((2, 6, 6, 0), (5, 4, 8, 3))
 SIMULATION_STEP_SECONDS = 20
+# "Demo Nearby Device 2" on the Nearby devices page (index, minutes present, minutes away): long enough
+# away for the default five minutes.
+SIMULATED_NEARBY = (1, 3, 6)
 
 
 def _is_allowed_demo_change(request: Request) -> bool:
-    """Device status, notification settings and dismissing notifications are allowed in the demo."""
+    """Allowed in the demo: device status and hiding or deleting, saved filters, notification settings."""
     return any(
         request.method == method and pattern.fullmatch(request.url.path) for method, pattern in _ALLOWED_DEMO_CHANGES
     )
@@ -599,6 +702,7 @@ def _is_allowed_demo_change(request: Request) -> bool:
 
 def simulate_step(engine: Engine, dataset: dict[str, Any], started: datetime, now: datetime) -> None:
     """Keep the demo collector "running" and toggle a few devices so notifications can be seen."""
+    from src.demo_history import extend_history
     from src.presence_calendar import as_naive_utc, record_collector_heartbeat
 
     naive_now = as_naive_utc(now)
@@ -620,7 +724,40 @@ def simulate_step(engine: Engine, dataset: dict[str, Any], started: datetime, no
                 latest.scan_count += 1
             else:
                 session.add(VisibilityWindow(mac_address=mac, first_seen=naive_now, last_seen=naive_now, scan_count=1))
+        _seed_demo_addresses(session, dataset)
+        extend_history(session, dataset, now)
+        capture = _simulate_nearby(session, dataset, minutes, now)
         session.commit()
+    _simulate_alerts(engine, capture, now)
+
+
+def _simulate_nearby(session: Session, dataset: dict[str, Any], minutes: float, now: datetime) -> Any:
+    """One synthetic discovery round, stored like a real one so that nearby notifications can be tried."""
+    from src.windows_nearby import NearbyCapture, store_nearby_capture
+
+    toggled, present_for, away_for = SIMULATED_NEARBY
+    capture = NearbyCapture()
+    capture.started_at = capture.completed_at = now
+    capture.protocols_started = 3
+    for index, row in enumerate(dataset.get("nearby_devices", [])):
+        if index == toggled and minutes % (present_for + away_for) >= present_for:
+            continue
+        capture.append({key: row[key] for key in ("identity", "source", "name", "address", "manufacturer", "model")})
+    store_nearby_capture(session, capture)
+    return capture
+
+
+def _simulate_alerts(engine: Engine, capture: Any, now: datetime) -> None:
+    """Evaluate alerts on the simulated cycle: only nearby and suspicious-device alerts have data here."""
+    from src.config import AppConfig
+    from src.events.engine import evaluate_events
+    from src.events.facts import CycleFacts
+
+    facts = CycleFacts(started=now, finished=now, config=AppConfig(), nearby=capture)
+    facts.dns_servers = None
+    facts.dhcp_servers = None
+    facts.gateways = []  # never read this computer's routing table
+    evaluate_events(engine, facts)
 
 
 def _run_simulation(directory: Path, stop: threading.Event) -> None:

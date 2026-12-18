@@ -206,6 +206,8 @@ SSID:MyHomeNetwork
 BSSID:AA:BB:CC:DD:EE:FF
 MODE:Infra
 CHAN:36
+FREQ:5180 MHz
+BANDWIDTH:80 MHz
 SIGNAL:85
 SECURITY:WPA2
 
@@ -217,12 +219,26 @@ SIGNAL:20
 SECURITY:
 """
 
+    def test_adjacent_radios_with_same_ssid(self) -> None:
+        output = (
+            "SSID:    Home: WiFi\nBSSID:   02:00:00:00:00:01\nCHAN: 1\nSECURITY: WPA2 WPA3\n"
+            "SSID:    Home: WiFi\nBSSID:   02:00:00:00:00:02\nCHAN: 100\nSECURITY: WPA2 WPA3\n"
+            "SSID:    Other\nBSSID:   02:00:00:00:00:03\nCHAN: 6\n"
+        )
+        assert [(ap.ssid, ap.bssid, ap.channel) for ap in _parse_nmcli_output(output)] == [
+            ("Home: WiFi", "02:00:00:00:00:01", 1),
+            ("Home: WiFi", "02:00:00:00:00:02", 100),
+            ("Other", "02:00:00:00:00:03", 6),
+        ]
+
     @pytest.mark.timeout(30)
     def test_parses_nmcli_blocks(self) -> None:
         networks = _parse_nmcli_output(self.SAMPLE_OUTPUT)
         assert len(networks) == 2
         assert networks[0].ssid == "MyHomeNetwork"
         assert networks[0].channel == 36
+        assert (networks[0].frequency_mhz, networks[0].width_mhz) == (5180, 80)
+        assert (networks[1].frequency_mhz, networks[1].width_mhz) == (None, None)
         assert networks[1].ssid == "<Hidden>"
         assert networks[1].authentication == "Open"
         assert networks[1].encryption == "None"

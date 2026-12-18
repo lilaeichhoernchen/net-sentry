@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from src.demo import DemoSafetyMiddleware, create_demo_database, generate_dataset, serve_demo
+from src.demo_history import ROTATING_STEPS
 from src.models import CollectorRun, Device, NearbyDevice, VisibilityWindow
 
 
@@ -43,8 +44,9 @@ def test_ui_snapshot_and_existing_database_protection(tmp_path):
     engine = create_demo_database(generate_dataset(), path)
     try:
         with Session(engine) as session:
-            assert session.query(Device).count() == 96
-            assert session.query(VisibilityWindow).count() == 611
+            rotating = 2 * ROTATING_STEPS  # two pairs of earbuds changing their address, one sighting per address
+            assert session.query(Device).count() == 96 + rotating
+            assert session.query(VisibilityWindow).count() == 611 + rotating
             assert session.query(CollectorRun).count() == 6
             assert session.query(NearbyDevice).count() == 7
         original = path.read_bytes()
@@ -119,7 +121,7 @@ def test_generated_raw_samples_work_with_production_parsers():
         patch("src.wifi_scanner.lookup_vendor", return_value="Synthetic vendor"),
         patch("src.network_discovery.lookup_vendor", return_value="Synthetic vendor"),
         patch("src.bluetooth_scanner.lookup_vendor", return_value="Synthetic vendor"),
-        patch("src.ssdp_scanner._arp_lookup_mac", return_value=""),
+        patch("src.ssdp_scanner.arp_lookup_mac", return_value=""),
         patch("subprocess.run", side_effect=AssertionError("No live ARP in raw parser tests")),
     ):
         assert _parse_netsh_output(raw["netsh"])[0].bssid == data["devices"][1]["mac_address"]

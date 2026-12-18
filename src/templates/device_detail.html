@@ -10,6 +10,7 @@
     <title>{{ device.device_name or device.mac_address }} — Net Sentry</title>
     <link rel="icon" href="data:,">
     {% include "page_assets.html" %}
+    {% if has_history %}{% include "history_assets.html" %}{% endif %}
     <style>
         :root {
             --bg: #1a1a2e;
@@ -87,6 +88,13 @@
             background: var(--primary); color: var(--text); cursor: pointer; font-size: 0.85rem; text-decoration: none;
             white-space: nowrap;
         }
+        #ble-inspection { overflow-wrap: anywhere; }
+        #ble-inspection p, #ble-inspection details { margin-top: .65rem; line-height: 1.45; font-size: .9rem; }
+        #ble-inspection form { display: flex; align-items: center; flex-wrap: wrap; gap: .8rem; margin-top: 1rem; font-size: .9rem; }
+        #ble-inspection summary { cursor: pointer; }
+        #ble-inspection .meta-grid { margin: 1rem 0; }
+        #ble-inspection small { display: block; color: var(--text-dim); }
+        #ble-inspection button:disabled { opacity: .6; cursor: wait; }
         .btn:hover { opacity: 0.85; }
         .btn.active { background: var(--accent); border-color: var(--accent); }
         .export-links { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
@@ -127,6 +135,18 @@
         .similar-likely { background: #2e7d32; color: #fff; }
         .similar-possible { background: #1565c0; color: #fff; }
         .similar-weak-hint { background: #546e7a; color: #fff; }
+        .lookalikes h3 { font-size: 0.95rem; margin: 1.1rem 0 0.4rem; }
+        .lookalikes .status-hint { margin: 0.3rem 0; }
+        .chain { border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.7rem; margin: 0.5rem 0; }
+        .chain-head { display: flex; flex-wrap: wrap; gap: 0.3rem 0.7rem; align-items: center; }
+        .chain-head .btn { margin-left: auto; }
+        .chain-links { margin: 0.4rem 0 0; padding-left: 1.4rem; display: grid; gap: 0.2rem; font-size: 0.85rem; }
+        .chain-gap { display: inline-block; min-width: 4.2rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+        .chain-badge { background: #6a1b9a; color: #fff; }
+        .lookalike-table td, .sighting-table td { white-space: nowrap; }
+        .lookalike-table td:nth-child(3), .lookalike-table td:nth-child(5) { white-space: normal; min-width: 12rem; }
+        .sighting-own td { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+        .lookalike-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin-top: 0.5rem; }
         .status-hint { font-size: 0.8rem; color: var(--text-dim); margin-top: 0.6rem; }
         /* Readable text (WCAG AA 4.5:1) in both themes. */
         .btn.active, .pagination .btn.active { background: #c62845; border-color: #c62845; color: #fff; }
@@ -135,6 +155,12 @@
         [data-theme="light"] .signal-weak { color: #c62828; }
         [data-theme="light"] .signal-good { color: #2e7d32; }
         [data-theme="light"] .signal-fair { color: #a65200; }
+        fieldset { min-width: 0; }
+        @media (max-width: 700px) {
+            .card { min-width: 0; overflow-x: auto; }
+            .watch-channels input { max-width: 100%; }
+            .watch-channels label { flex-wrap: wrap; overflow-wrap: anywhere; }
+        }
     </style>
 </head>
 <body>
@@ -163,6 +189,15 @@
         </fieldset>
         <p class="status-hint" id="status-hint">Shown as an icon in the device table. Changes save immediately. <span id="status-message" role="status" aria-live="polite"></span></p>
     </div>
+
+    {% if device.merged_into %}
+    <p class="card" id="merged-into">This record was merged into <a href="/devices/{{ device.merged_into }}" style="color:inherit;">{{ device.merged_into }}</a>, so the device table does not list it. Its earlier history is kept here.</p>
+    {% endif %}
+    {% if merged_records %}
+    <p class="card" id="merged-records">{% if merged_count > merged_records|length %}{{ merged_count }} records merged into this device, the latest {{ merged_records|length }}{% else %}Records merged into this device{% endif %}, with their earlier history{% if device.device_type == 'bluetooth' %} (old random addresses are deleted {{ alias_days }} day{{ '' if alias_days == 1 else 's' }} after they were last seen){% endif %}:{% for record in merged_records %} <a href="/devices/{{ record.mac_address }}" style="color:inherit;">{{ record.mac_address }}</a>{% endfor %}</p>
+    {% endif %}
+
+    {% include "device_observations.html" %}
 
     <!-- Presence notifications -->
     <div class="card" id="notifications">
@@ -260,6 +295,16 @@
                 <span>{{ device.hostname }}</span>
             </div>
             {% endif %}
+            {% if addresses %}
+            <div class="meta-item" style="grid-column:1/-1;">
+                <span class="meta-label">All IP addresses seen</span>
+                <ul id="device-addresses" style="list-style:none;padding:0;">
+                    {% for item in addresses %}
+                    <li style="overflow-wrap:anywhere;"><code>{{ item.address }}</code> <span style="font-size:0.8rem;">IPv{{ 6 if ':' in item.address else 4 }}, last seen {{ item.last_seen|local_time }}</span></li>
+                    {% endfor %}
+                </ul>
+            </div>
+            {% endif %}
             {% if device.ip_address %}
             <div class="meta-item">
                 <span class="meta-label">IP Address</span>
@@ -354,6 +399,8 @@
     </div>
     {% endif %}
 
+    {% if lookalikes %}{% include "device_lookalikes.html" %}{% endif %}
+
     {% if wifi is defined and wifi.visible %}
     <div class="card">
         <h2>Wi-Fi observations</h2>
@@ -397,9 +444,64 @@
                 {% endfor %}
             {% endif %}
         </p>
+        {% set tcp_rows = device.service_info|tcp_services %}
+        {% if tcp_rows %}
+        <div class="table-scroll" style="margin-bottom:0.8rem;"><table class="history-table" aria-label="What answers on the open ports">
+            <thead><tr><th scope="col">Port</th><th scope="col">Service</th><th scope="col">Product</th><th scope="col">What it said</th><th scope="col">Certificate</th></tr></thead>
+            <tbody>
+            {% for number, s in tcp_rows %}
+                <tr>
+                    <td>{{ number }}</td>
+                    <td>{% if s.service %}{{ s.service }}{% elif s.by_port %}<span title="Nothing recognised: the usual service of this port number" style="opacity:0.7;">{{ s.by_port }}?</span>{% else %}–{% endif %}</td>
+                    <td>{{ s.product or '–' }}</td>
+                    <td style="white-space:normal;overflow-wrap:anywhere;">{{ s.banner or ('no answer' if not s.service else '–') }}</td>
+                    <td style="white-space:normal;">{% if s.tls %}{{ s.tls.version }}{% if s.tls.subject %}, {{ s.tls.subject }}{% endif %}{% if s.tls.self_signed %}, self-signed{% elif s.tls.issuer %}, by {{ s.tls.issuer }}{% endif %}{% if s.tls.expires %}, expires {{ s.tls.expires[:10] }}{% endif %}{% else %}–{% endif %}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table></div>
+        <p style="font-size:0.8rem;margin-bottom:0.6rem;">Read {% if device.services_probed_at %}<time class="compact-age" datetime="{{ device.services_probed_at|iso_utc }}" data-local-title title="{{ device.services_probed_at|time_marker }}">{{ device.services_probed_at|iso_utc }}</time>{% endif %} by connecting to each open port and listening, or sending the smallest request that suits it (GET /, a TLS handshake). Nothing is logged in to.</p>
+        {% endif %}
         <p style="font-size:0.8rem;margin-bottom:0.6rem;">{% if showing_full %}Showing the result of the <strong>full scan of all 65,535 TCP ports</strong>.{% elif device.open_ports is not none %}Showing the result of the quick scan, which checks only the configured TCP port list.{% else %}Quick scans check only the configured TCP port list; full scans check all 65,535 TCP ports.{% endif %} Service names are inferred from port numbers.</p>
-        {% if device.ip_address|can_scan %}<div style="display:flex;gap:0.5rem;flex-wrap:wrap;"><button class="btn" data-port-scan="{{ device.mac_address }}" title="Check the configured shortlist of common ports">Scan ports</button><button class="btn" data-port-scan="{{ device.mac_address }}" data-full="1" title="Check all 65,535 TCP ports; takes minutes">Full port scan</button></div>{% else %}<p>No usable IP address: this device cannot be port scanned.</p>{% endif %}
+        {% if device.ip_address|can_scan %}<div style="display:flex;gap:0.5rem;flex-wrap:wrap;"><button type="button" class="btn" data-port-scan="{{ device.mac_address }}"{% if device.open_ports %} data-known="1"{% endif %} title="Check the configured shortlist of common ports">Scan ports</button>{% if device.open_ports or device.open_udp_ports %}<button type="button" class="btn" data-port-scan="{{ device.mac_address }}" data-identify="1" title="Connect to each open port and read what answers: SSH, web server, FTP, Telnet, TLS certificate, ...">Identify services</button>{% endif %}<button type="button" class="btn" data-port-scan="{{ device.mac_address }}"{% if device.open_ports %} data-known="1"{% endif %} data-full="1" title="Check all 65,535 TCP ports; takes minutes">Full port scan</button></div>{% else %}<p>No usable IP address: this device cannot be port scanned.</p>{% endif %}
         <p id="port-scan-status" role="status" aria-live="polite"></p>
+    </div>
+
+    <div class="card" id="udp-ports">
+        <h2>UDP ports</h2>
+        {% set quick_udp = device.quick_udp_scan_at %}{% set full_udp = device.full_udp_scan_at %}
+        <div class="meta-grid port-scan-times" style="margin-bottom:0.8rem;">
+            {% for label, value, hint in [('Last UDP scan', quick_udp, 'configured UDP port list'), ('Last full UDP scan', full_udp, 'all 65,535 UDP ports')] %}
+            <div class="meta-item"><span class="meta-label" title="{{ hint }}">{{ label }}</span><span>{% if value %}{{ value|local_time('minute') }} (<time class="compact-age" datetime="{{ value|iso_utc }}" data-local-title title="{{ value|time_marker }}">{{ value|iso_utc }}</time>){% else %}Never{% endif %}</span></div>
+            {% endfor %}
+        </div>
+        <p style="margin-bottom:0.6rem;">
+            {% if device.open_udp_ports is none %}Not scanned yet.
+            {% elif not device.open_udp_ports %}No UDP port answered{% if quick_udp or full_udp %} in the scanned list{% endif %}.
+            {% else %}
+                {% for port in device.open_udp_ports|udp_ports %}
+                    <span class="badge" {% if port.state != 'open' %}title="Silent: open, or blocked by a firewall; UDP cannot tell the two apart" style="opacity:0.7;"{% else %}title="Answered a request"{% endif %}>{{ port.label }}</span>
+                {% endfor %}
+            {% endif %}
+        </p>
+        {% set udp_rows = device.service_info|udp_services %}
+        {% if udp_rows %}
+        <div class="table-scroll" style="margin-bottom:0.8rem;"><table class="history-table" aria-label="What answers on the UDP ports">
+            <thead><tr><th scope="col">Port</th><th scope="col">Service</th><th scope="col">Product</th><th scope="col">What it said</th></tr></thead>
+            <tbody>
+            {% for number, s in udp_rows %}
+                <tr>
+                    <td>{{ number }}</td>
+                    <td>{% if s.service %}{{ s.service }}{% elif s.by_port %}<span title="No answer: the usual service of this port number" style="opacity:0.7;">{{ s.by_port }}?</span>{% else %}–{% endif %}</td>
+                    <td style="white-space:normal;overflow-wrap:anywhere;">{{ s.product or '–' }}</td>
+                    <td style="white-space:normal;overflow-wrap:anywhere;">{{ s.banner or ('no answer' if not s.service else '–') }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table></div>
+        {% endif %}
+        <p style="font-size:0.8rem;margin-bottom:0.6rem;">UDP has no handshake: a port that answers a request is open, a closed one usually makes the device report “port unreachable”, and a silent one is either open or blocked. A full scan lists only ports that answered, because a firewall or a rate limit makes every port silent.</p>
+        {% if device.ip_address|can_scan %}<div style="display:flex;gap:0.5rem;flex-wrap:wrap;">{% if device.open_udp_ports %}<button type="button" class="btn" data-port-scan="{{ device.mac_address }}" data-identify="1" title="Ask each UDP port that answered what it is: SNMP description, NTP stratum, NetBIOS name, SSDP server, mDNS services, ...">Identify services</button>{% endif %}<button type="button" class="btn" data-port-scan="{{ device.mac_address }}" data-udp="1"{% if device.open_udp_ports %} data-known="1"{% endif %} title="Probe the configured UDP ports (DNS, NTP, SNMP, SSDP, mDNS, …)">Scan UDP ports</button><button type="button" class="btn" data-port-scan="{{ device.mac_address }}" data-udp="1" data-full="1"{% if device.open_udp_ports %} data-known="1"{% endif %} title="Probe all 65,535 UDP ports; takes minutes">Full UDP scan</button></div>{% endif %}
     </div>
 
     <!-- Label / Notes / Photo card -->
@@ -440,6 +542,9 @@
     </div>
 
     <!-- Visibility windows card -->
+    {% if has_history %}
+    <div class="card" id="history">{% include "device_history.html" %}</div>
+    {% endif %}
     <div class="card">
         <h2>Visibility Windows ({{ total_windows }} total)</h2>
         <div class="export-links">
@@ -621,5 +726,6 @@
     });
 </script>
 <script src="/static/js/port-scan.js" defer></script>
+<script src="/static/js/lookalikes.js" defer></script>
 </body>
 </html>

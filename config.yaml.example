@@ -7,7 +7,8 @@ json_logging: false
 
 # OpenTelemetry distributed tracing.
 # exporter: "console" | "otlp" | "none"
-# For OTLP, set OTEL_EXPORTER_OTLP_ENDPOINT env var (default: http://localhost:4317).
+# For OTLP, install the observability extra (pip install -e ".[observability]"; without it spans go to the console)
+# and set the OTEL_EXPORTER_OTLP_ENDPOINT env var (default: http://localhost:4317).
 tracing:
   enabled: false
   service_name: net-sentry
@@ -22,9 +23,14 @@ scan:
   gap_seconds: 300
   # Enable/disable individual scan types
   wifi_enabled: true        # Windows: netsh, Linux: nmcli/iw
-  bluetooth_enabled: true   # Classic Bluetooth (Windows PowerShell backend)
-  windows_nearby_enabled: false # Windows WCN, Wi-Fi Direct and fresh classic Bluetooth discovery (12 seconds)
+  bluetooth_enabled: false  # Opt in to Classic Bluetooth scans and the Windows nearby Bluetooth watcher
+  linux_nearby_enabled: false # Opt-in Wi-Fi Direct discovery using NetworkManager
+  linux_nearby_interface: ""  # The wifi-p2p device in nmcli device status
+  windows_nearby_enabled: false # Windows WCN and Wi-Fi Direct watching
   ble_enabled: true         # BLE scanning on Linux (BlueZ) and Windows via bleak
+  # Treat every device as one you own or may inspect, so "Read device information" needs no confirmation
+  # (a device can still be set to "ask first"). Only turn this on where nobody else's devices are in range.
+  ble_inspection_allowed_by_default: false
   arp_enabled: true
   network_ping_enabled: true # One ICMP echo per discovered IPv4 host per scan cycle
   mdns_enabled: true
@@ -67,6 +73,7 @@ snmp:
   max_hosts: 254
 
 database:
+  # PostgreSQL, e.g. "postgresql+pg8000://user:password@localhost:5432/net-sentry", needs the postgres extra.
   url: "sqlite:///net-sentry.db"
   # Number of days to keep visibility windows.  Set to 0 to keep forever (default).
   retention_days: 0
@@ -188,6 +195,18 @@ port_scan:
   # "Full port scan" button on the device page: all 65,535 TCP ports of one device.
   full_scan_timeout_seconds: 0.4
   full_scan_workers: 256
+  # UDP scan buttons (kept apart from the TCP ports): a shortlist of services that answer a request. A port that
+  # answers is open; one that stays silent is shown as open or filtered (UDP cannot tell the two apart).
+  udp_ports: [53, 67, 69, 123, 137, 161, 500, 1900, 3478, 3702, 4500, 5353, 5683, 51820]
+  udp_timeout_seconds: 1.0       # wait per attempt for a silent port
+  udp_retries: 1                 # extra attempts for a silent port of the shortlist
+  # "Full UDP scan": all 65,535 UDP ports of one device; only ports that answer are listed.
+  full_udp_timeout_seconds: 0.5
+  full_udp_workers: 256
+  # "Identify services" button: connects to each open TCP port, reads what the service says (or sends the smallest
+  # request that suits it, e.g. GET /) and shows the product, banner and TLS certificate. Read-only.
+  probe_timeout_seconds: 2.0
+  probe_workers: 8
 
 # ---------------------------------------------------------------------------
 # Device identification (see docs/device-identification.md)
@@ -197,6 +216,8 @@ port_scan:
 identification:
   # Listen for DHCP requests (UDP 67): hostname and OS of devices joining the
   # network. Needs root or CAP_NET_BIND_SERVICE; turn off on a DHCP server.
+  # Linux limits reception to the default IPv4 interface selected at startup.
+  # Restart after changing the default route (for example, Wi-Fi to Ethernet).
   dhcp_listen: true
   # Reverse DNS asked at the router, which knows its DHCP clients' hostnames.
   router_dns: true
@@ -269,3 +290,37 @@ notifications:
   ntfy_token: ""
   # How your phone reaches this web UI, so tapping a notification opens the device.
   public_url: ""
+
+# ---------------------------------------------------------------------------
+# Router history (needs a FRITZ!Box under routers)
+# ---------------------------------------------------------------------------
+# Line quality, Wi-Fi signal and speed, traffic per device and traffic prioritization: see the Internet page.
+router_history:
+  enabled: true
+  # How long to keep each kind, in days. 0 = forever.
+  line_days: 90      # one sample per scan
+  wifi_days: 30      # one sample per Wi-Fi device every five minutes; also the router's latency readings
+  traffic_days: 400  # hourly totals per device, and prioritization periods
+
+# ---------------------------------------------------------------------------
+# Bluetooth devices that change their random address
+# ---------------------------------------------------------------------------
+# Many phones, earbuds and trackers change their address every few minutes. A new random address that has the
+# same name and vendor (none matches none) and advertises the same (or nothing, like the other), and appears
+# shortly after such a device stopped being seen at a similar signal, counts as that device: one record per device
+# instead of one per address. Stored records are chained and merged the same way once an hour.
+# Identical devices (e.g. four Tile trackers) may get their histories mixed, but stay about one record each.
+bluetooth_merge:
+  enabled: true
+  handover_seconds: 300  # the new address appeared at most this long after the device was last seen
+  signal_db: 10          # at most this far from the device's last signal
+  alias_days: 7          # old addresses are deleted this long after they were last seen
+
+# ---------------------------------------------------------------------------
+# Ping history
+# ---------------------------------------------------------------------------
+# Ping time and packet loss of each network device, charted on its page. Stored as one row per device and
+# 5 minutes for the last week, then merged into one row per hour. With 180 days that is about 6,200 rows and
+# 1.1 MB per pinged device (measured with SQLite), so about 1.1 GB for 1,000 devices.
+ping_history:
+  days: 180  # 0 = forever
